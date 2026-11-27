@@ -81,6 +81,10 @@ def _native_hash_input(token_ids: Any) -> tuple[array, int, int, bool]:
 def get_native_hash(
     token_ids: Any, prior_digest: Optional[bytes], page_size: Optional[int] = None
 ) -> str | list[str]:
+    source = getattr(token_ids, "token_ids", token_ids)
+    if getattr(source, "cache_hash", None):
+        raw = token_ids.raw_token_ids() if hasattr(token_ids, "raw_token_ids") else source
+        return raw.cache_hash(prior_digest, page_size, getattr(token_ids, "is_bigram", False))
     raw, logical_len, unit_width, is_bigram = _native_hash_input(token_ids)
     return _load_native_hash_module().get_hash(
         raw, logical_len, unit_width, is_bigram, prior_digest, page_size

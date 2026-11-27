@@ -61,6 +61,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     initial_state,
     initial_state_indices,
     stride_init_state,
+    transition_state,
+    stride_transition_state,
     cu_seqlens,
     chunk_offsets,
     track_state,
@@ -78,6 +80,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_INITIAL_STATE: tl.constexpr,
     INPLACE_UPDATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
+    HAS_TRANSITION: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     NT_BUCKET: tl.constexpr,
     USE_EXP2: tl.constexpr,
@@ -85,6 +88,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
+    is_transition = HAS_TRANSITION and tl.program_id(2) == 1
     if IS_VARLEN:
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
@@ -98,37 +102,41 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
 
+    index = tl.load(initial_state_indices + i_n).to(tl.int64)
+    # Padded rows carry the -1 sentinel; the decode kernel guards on it
+    # (fused_recurrent.py), the chunked extend path did not.
+    valid_state = index >= 0
+    diagonal_row = (i_v * BV + tl.arange(0, BV))[:, None]
+    diagonal_col = tl.arange(0, 64)[None, :]
     # [BV, BK]
-    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
+    b_h1 = (is_transition & valid_state & (diagonal_row == diagonal_col)).to(tl.float32)
     if K > 64:
-        b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+        b_h2 = (is_transition & valid_state & (diagonal_row == diagonal_col + 64)).to(tl.float32)
     if K > 128:
-        b_h3 = tl.zeros([BV, 64], dtype=tl.float32)
+        b_h3 = (is_transition & valid_state & (diagonal_row == diagonal_col + 128)).to(tl.float32)
     if K > 192:
-        b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
+        b_h4 = (is_transition & valid_state & (diagonal_row == diagonal_col + 192)).to(tl.float32)
 
     # calculate offset
     h += ((boh * H + i_h) * V * K).to(tl.int64)
     v += ((bos * H + i_h) * V).to(tl.int64)
     k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
     w += ((bos * H + i_h) * K).to(tl.int64)
-    if SAVE_NEW_VALUE:
+    if SAVE_NEW_VALUE and not is_transition:
         v_new += ((bos * H + i_h) * V).to(tl.int64)
     stride_v = H * V
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
 
-    # Slot stride comes from the caller (initial_state.stride(0)): the state pool
-    # may be an envelope-strided view (page-major / unified memory), where the
-    # per-slot pitch spans ALL layers' state, not H*V*K. int64: envelope pitches
+    # Each workspace supplies its own slot stride: state pools may be
+    # envelope-strided (page-major / unified memory), with per-slot pitch
+    # spanning all layers rather than H*V*K. int64: envelope pitches
     # overflow an int32 index product.
-    index = tl.load(initial_state_indices + i_n).to(tl.int64)
-    # Padded rows carry the -1 sentinel; the decode kernel guards on it
-    # (fused_recurrent.py), the chunked extend path did not.
-    valid_state = index >= 0
     h0 = initial_state + index * stride_init_state
     ht = initial_state + index * stride_init_state
+    if HAS_TRANSITION and is_transition:
+        ht = transition_state + index * stride_transition_state
     if USE_INITIAL_STATE:
         h0 = h0 + i_h * V * K
     if INPLACE_UPDATE:
@@ -144,7 +152,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         p_track_base = track_state
 
     # load initial state
-    if USE_INITIAL_STATE and valid_state:
+    if USE_INITIAL_STATE and not is_transition and valid_state:
         p_h0_1 = tl.make_block_ptr(h0, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
         b_h1 += tl.load(p_h0_1, boundary_check=(0, 1)).to(tl.float32)
         if K > 64:
@@ -165,27 +173,28 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # main recurrence
     for i_t in range(NT):
-        p_h1 = tl.make_block_ptr(
-            h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
-        )
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
-        if K > 64:
-            p_h2 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+        if not is_transition:
+            p_h1 = tl.make_block_ptr(
+                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
             )
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
-        if K > 128:
-            p_h3 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
-            )
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
-        if K > 192:
-            p_h4 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
-            )
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
+            if K > 64:
+                p_h2 = tl.make_block_ptr(
+                    h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+                )
+                tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
+            if K > 128:
+                p_h3 = tl.make_block_ptr(
+                    h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
+                )
+                tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
+            if K > 192:
+                p_h4 = tl.make_block_ptr(
+                    h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
+                )
+                tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
 
-        if TRACK_STATE and i_t == i_track:
+        if TRACK_STATE and not is_transition and i_t == i_track:
             p_t1 = tl.make_block_ptr(
                 p_track_base, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
             )
@@ -232,9 +241,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         p_v = tl.make_block_ptr(
             v, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
         )
-        b_v = tl.load(p_v, boundary_check=(0, 1)) - b_v
+        b_v = tl.where(is_transition, 0.0, tl.load(p_v, boundary_check=(0, 1))) - b_v
 
-        if SAVE_NEW_VALUE:
+        if SAVE_NEW_VALUE and not is_transition:
             p_v = tl.make_block_ptr(
                 v_new, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
             )
@@ -364,7 +373,13 @@ def chunk_gated_delta_rule_fwd_h(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
+    transition_state: Optional[torch.Tensor] = None,
+    zero_initial_state: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Optionally write identity-seeded, zero-u T to an output-only FP32 transition_state.
+
+    zero_initial_state ignores seed contents while retaining the in-place output target.
+    """
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
     )
@@ -377,9 +392,18 @@ def chunk_gated_delta_rule_fwd_h(
         assert track_state.dtype == torch.float32, (
             f"track_state must be fp32, got {track_state.dtype}"
         )
+    assert not zero_initial_state or (initial_state is not None and inplace_update)
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = CHUNK_SIZE
+    if transition_state is not None:
+        assert initial_state is not None and initial_state.is_cuda and initial_state.dtype == torch.float32 and inplace_update
+        assert transition_state.device == initial_state.device and transition_state.dtype == torch.float32
+        assert V == K and initial_state.shape[1:] == (H, V, K) and transition_state.shape == initial_state.shape
+        assert initial_state.stride()[1:] == transition_state.stride()[1:] == (V * K, K, 1)
+        assert initial_state.stride(0) >= H * V * K and transition_state.stride(0) >= H * V * K
+        assert initial_state.untyped_storage().data_ptr() != transition_state.untyped_storage().data_ptr()
+        assert track_state is None or track_state.untyped_storage().data_ptr() != transition_state.untyped_storage().data_ptr()
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
@@ -399,7 +423,7 @@ def chunk_gated_delta_rule_fwd_h(
     v_new = torch.empty_like(u) if save_new_value else None
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (triton.cdiv(V, meta["BV"]), N * H, 2 if transition_state is not None else 1)
 
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
@@ -414,6 +438,8 @@ def chunk_gated_delta_rule_fwd_h(
         # Envelope-strided state pools (page-major / unified memory) have a
         # per-slot pitch != H*V*K; contiguous pools pass exactly H*V*K.
         stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
+        transition_state=transition_state,
+        stride_transition_state=(transition_state.stride(0) if transition_state is not None else 0),
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         track_state=track_state,
@@ -427,9 +453,10 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_G=g is not None,
         USE_GK=gk is not None,
-        USE_INITIAL_STATE=initial_state is not None,
+        USE_INITIAL_STATE=initial_state is not None and not zero_initial_state,
         INPLACE_UPDATE=inplace_update,
         SAVE_NEW_VALUE=v_new is not None,
+        HAS_TRANSITION=transition_state is not None,
         IS_VARLEN=cu_seqlens is not None,
         NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
         USE_EXP2=use_exp2,

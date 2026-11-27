@@ -101,6 +101,7 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    ORDERED_REDUCTION_WIDTH: tl.constexpr = 0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -155,7 +156,33 @@ def _layer_norm_fwd_1pass_kernel(
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
     else:
         xbar = tl.where(mask, x, 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
+        if ORDERED_REDUCTION_WIDTH:
+            # Preserve each thread's sequential sum across Triton versions.
+            if ORDERED_REDUCTION_WIDTH == 4:
+                x4 = tl.reshape(xbar, (ROWS_PER_BLOCK, BLOCK_N // 4, 2, 2))
+                xeven, xodd = tl.split(x4)
+                x0, x2 = tl.split(xeven)
+                x1, x3 = tl.split(xodd)
+            else:
+                x8 = tl.reshape(xbar, (ROWS_PER_BLOCK, BLOCK_N // 8, 2, 2, 2))
+                even, odd = tl.split(x8)
+                even0, even1 = tl.split(even)
+                odd0, odd1 = tl.split(odd)
+                x0, x4 = tl.split(even0)
+                x2, x6 = tl.split(even1)
+                x1, x5 = tl.split(odd0)
+                x3, x7 = tl.split(odd1)
+            partial = x0 * x0 + x1 * x1
+            partial = partial + x2 * x2
+            partial = partial + x3 * x3
+            if ORDERED_REDUCTION_WIDTH == 8:
+                partial = partial + x4 * x4
+                partial = partial + x5 * x5
+                partial = partial + x6 * x6
+                partial = partial + x7 * x7
+            var = tl.sum(partial, axis=1) / N
+        else:
+            var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
         mean = 0.0  # Placeholder for RMS norm
 
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
@@ -243,6 +270,7 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    ordered_reduction: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -282,6 +310,9 @@ def _layer_norm_fwd(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
+    ordered_width = BLOCK_N // (num_warps * 32) if ordered_reduction else 0
+    if ordered_reduction:
+        assert is_rms_norm and ordered_width in (4, 8)
     # Calculate rows per block based on SM count
     rows_per_block = calc_rows_per_block(M, x.device)
     quant = {}
@@ -340,6 +371,7 @@ def _layer_norm_fwd(
             Z_HEADS=z.shape[1] if z_is_3d else 1,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
+            ORDERED_REDUCTION_WIDTH=ordered_width,
             num_warps=num_warps,
             ACTIVATION=activation,
             **pdl_kwargs,
@@ -363,6 +395,7 @@ def rms_norm_gated(
     norm_before_gate=True,
     is_rms_norm=False,
     activation: str = "swish",
+    ordered_reduction: bool = False,
 ):
     """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
 
@@ -386,6 +419,7 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
+        assert not ordered_reduction, "Ordered RMS reduction requires the Triton backend"
         assert activation == "swish", "NPU only supports swish activation"
     y, mean, rstd = _layer_norm_fwd(
         x,
@@ -397,6 +431,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
+        **({"ordered_reduction": True} if ordered_reduction else {}),
     )
     return y.reshape(x_shape_og)
 
@@ -414,6 +449,7 @@ class LayerNormFn(torch.autograd.Function):
         norm_before_gate=True,
         is_rms_norm=False,
         activation: str = "swish",
+        ordered_reduction: bool = False,
     ):
         return rms_norm_gated(
             x=x,
@@ -425,6 +461,7 @@ class LayerNormFn(torch.autograd.Function):
             norm_before_gate=norm_before_gate,
             is_rms_norm=is_rms_norm,
             activation=activation,
+            ordered_reduction=ordered_reduction,
         )
 
 
@@ -438,9 +475,19 @@ def layernorm_fn(
     norm_before_gate=True,
     is_rms_norm=False,
     activation: str = "swish",
+    ordered_reduction: bool = False,
 ):
     return LayerNormFn.apply(
-        x, weight, bias, z, eps, group_size, norm_before_gate, is_rms_norm, activation
+        x,
+        weight,
+        bias,
+        z,
+        eps,
+        group_size,
+        norm_before_gate,
+        is_rms_norm,
+        activation,
+        ordered_reduction,
     )
 
 
@@ -495,6 +542,7 @@ class RMSNorm(torch.nn.Module):
         device=None,
         dtype=None,
         activation: str = "swish",
+        ordered_reduction: bool = False,
     ):
         """If group_size is not None, we do GroupNorm with each group having group_size elements.
         group_size=None is equivalent to group_size=hidden_size (i.e. there's only 1 group).
@@ -503,6 +551,7 @@ class RMSNorm(torch.nn.Module):
         super().__init__()
         self.eps = eps
         self.activation = activation
+        self.ordered_reduction = ordered_reduction
         self.weight = torch.nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
         self.register_parameter("bias", None)
         self.group_size = group_size
@@ -516,7 +565,8 @@ class RMSNorm(torch.nn.Module):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
         if _use_cpu:
             assert (
-                self.norm_before_gate
+                not self.ordered_reduction
+                and self.norm_before_gate
                 and self.group_size is None
                 and self.activation == "swish"
             ), (
@@ -536,4 +586,5 @@ class RMSNorm(torch.nn.Module):
                 norm_before_gate=self.norm_before_gate,
                 is_rms_norm=True,
                 activation=self.activation,
+                ordered_reduction=self.ordered_reduction,
             )

@@ -46,6 +46,12 @@ from typing import (
 import msgspec
 import numpy as np
 import torch
+
+from nebula.integrations.sglang.serving.messages import (
+    PicControlBatchOut, PicLoadEventOut, PicResidencyDeltaOut, PicScatterEnvelopeOut,
+    PicScatterHandleFields, PicScatterHandleResultFields, pic_request_fields,
+    pic_struct_fields,
+)
 import zmq
 import zmq.asyncio
 from pydantic import PlainValidator
@@ -174,6 +180,7 @@ MultimodalDataInputFormat = Union[
 
 
 @dataclass
+@pic_request_fields
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
@@ -1181,6 +1188,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
         self.time_stats = unwrap_from_pickle(self.time_stats)
 
 
+    pic_struct_fields(locals())
+
+
 class BatchTokenizedGenerateReqInput(BaseBatchReq, kw_only=True):
     # The batch of tokenized requests
     # Routing for request i is batch[i].http_worker_ipc, not http_worker_ipcs[i].
@@ -1846,6 +1856,14 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
     success: bool
 
 
+class PicScatterHandleReq(BaseReq, kw_only=True):
+    pic_struct_fields(locals(), PicScatterHandleFields)
+
+
+class PicScatterHandleOutput(BaseReq, kw_only=True):
+    pic_struct_fields(locals(), PicScatterHandleResultFields)
+
+
 class FlushCacheReqInput(BaseReq, kw_only=True):
     timeout_s: Optional[float] = None
 
@@ -2337,7 +2355,7 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 class SetInternalStateReq(BaseReq, kw_only=True):
     # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    server_args: Dict[str, Union[int, float, Dict[str, Union[int, float]]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
@@ -2654,7 +2672,7 @@ _struct_types = tuple(
     cls
     for cls in BaseReq.__subclasses__()
     + BaseBatchReq.__subclasses__()
-    + [PickleWrapper]
+    + [PickleWrapper, PicControlBatchOut, PicLoadEventOut, PicResidencyDeltaOut, PicScatterEnvelopeOut]
 )
 # Primitive types that msgpack can serialize directly without PickleWrapper.
 # Do not include str here: msgspec rejects a Union containing both str and bytes

@@ -362,6 +362,7 @@ class HiCacheController:
         if write_policy not in [
             "write_through",
             "write_through_selective",
+            "write_through_lru",
             "write_back",
         ]:
             raise ValueError(f"Invalid write policy: {write_policy}")
@@ -816,6 +817,7 @@ class HiCacheController:
         priority: Optional[int] = None,
         node_id: int = -1,
         extra_pools: Optional[List[PoolTransfer]] = None,
+        flush: bool = True,
     ) -> Optional[torch.Tensor]:
         """
         Back up KV caches from device memory to host memory.
@@ -828,7 +830,8 @@ class HiCacheController:
         self.write_queue.append(
             CacheOperation(host_indices, device_indices, node_id, priority)
         )
-        self.start_writing()
+        if flush:
+            self.start_writing()
         return host_indices
 
     def start_writing(self) -> None:

@@ -5,6 +5,8 @@ import logging
 from typing import Callable, Iterable, Optional, Set, Tuple, Union
 
 import torch
+
+from nebula.integrations.sglang.diagnostics.layer_dump import capture_layer
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -598,7 +600,9 @@ class BailingMoELinearAttention(nn.Module):
 
         if self.linear_scale:
             q = q * self.scaling
-        hidden = self.attn(q, k, v, forward_batch).to(hidden_states.dtype)
+        hidden = self.attn(q, k, v, forward_batch).reshape(
+            hidden_states.shape[0], self.q_size_per_rank
+        ).to(hidden_states.dtype)
         gate, _ = self.g_proj(hidden_states)
 
         if self.group_norm_size > 1:
@@ -734,7 +738,11 @@ class BailingMoELinearDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
-        self.use_mla = getattr(config, "full_attention_type", "mla") == "mla"
+        # Ring's standard attention configs omit the MLA head dimensions.
+        self.use_mla = (
+            getattr(config, "full_attention_type", "mla") == "mla"
+            and hasattr(config, "qk_nope_head_dim")
+        )
 
         if config.attention_type == 0:  # Linear layer
             self.attention = BailingMoELinearAttention(
@@ -855,7 +863,13 @@ class BailingMoELinearDecoderLayer(nn.Module):
         # logger.warning(
         #     f"===={self.layer_id=}, 1 shape= {hidden_states.shape}, {residual.shape}"
         # )
-        if not forward_batch.forward_mode.is_idle():
+        if (
+            get_bool_env_var("PIC_DIAG_DISABLE_FULL_ATTN")
+            and not isinstance(self.attention, BailingMoELinearAttention)
+        ):
+            # Diagnostic ablation: keep the FFN and residual path intact.
+            hidden_states = torch.zeros_like(hidden_states)
+        elif not forward_batch.forward_mode.is_idle():
             if self.use_mla:
                 hidden_states = self.attention(
                     positions=positions,
@@ -879,6 +893,7 @@ class BailingMoELinearDecoderLayer(nn.Module):
         # )
         hidden_states = self.mlp(hidden_states)
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        capture_layer(self.layer_id, "linear", hidden_states, forward_batch)
         return hidden_states
 
     @staticmethod

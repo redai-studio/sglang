@@ -36,6 +36,8 @@ from typing import (
 )
 
 import torch
+
+from nebula.integrations.sglang.attention.deepseek import DeepseekMHAPICForwardMixin
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
@@ -1977,6 +1979,7 @@ class DeepseekV2MoE(nn.Module):
 
 class DeepseekV2AttentionMLA(
     nn.Module,
+    DeepseekMHAPICForwardMixin,
     DeepseekMHAForwardMixin,
     DeepseekMHARocmForwardMixin,
     DeepseekMLAForwardMixin,
@@ -2183,7 +2186,7 @@ class DeepseekV2AttentionMLA(
         )
 
         self.alt_stream = alt_stream
-        self.attn_mha.kv_b_proj = None
+        self.init_pic_mha_metadata()
 
         self.w_kc = None
         self.w_vc = None
@@ -2797,11 +2800,17 @@ class DeepseekV2DecoderLayer(nn.Module):
             _mlp_ctx = nullcontext()
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                gemm_output_zero_allocator,
+            from nebula.integrations.sglang.execution.sparse_ffn import try_run_sparse_ffn
+
+            sparse_output = try_run_sparse_ffn(
+                self, hidden_states, forward_batch, ffn_exit.defer_moe_finalize
             )
+            if sparse_output is None:
+                hidden_states = self.mlp(
+                    hidden_states, forward_batch, gemm_output_zero_allocator
+                )
+            else:
+                hidden_states = sparse_output
         hidden_states = ffn_exit.finish(hidden_states)
 
         return (hidden_states, topk_indices)
@@ -2869,6 +2878,8 @@ def pp_stage_needs_embedding(pp_group, speculative_algorithm) -> bool:
 
 
 class DeepseekV2Model(nn.Module):
+    supports_pic_token_selection = True
+
     fall_back_to_pt_during_load = False
 
     def __init__(
@@ -3119,6 +3130,8 @@ class DeepseekV2Model(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         # Append-compatible, so the shared capture path below is unchanged.
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
+        selection = getattr(forward_batch, "pic_token_selection", None)
+        selection_layer = selection.layer_id if selection is not None else None
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -3144,6 +3157,11 @@ class DeepseekV2Model(nn.Module):
                     ),
                 )
                 index_topk_share.update(topk_indices)
+                if i == selection_layer:
+                    from nebula.integrations.sglang.execution.token_selection import finish_token_selection
+
+                    hidden_states = finish_token_selection(forward_batch, hidden_states)
+                    positions = forward_batch.positions
 
         if normal_end_layer != self.end_layer:
             hidden_states = model_forward_stages(
@@ -3365,6 +3383,8 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             hidden_states, aux_hidden_states = hidden_states
 
         if self.pp_group.is_last_rank:
+            if getattr(forward_batch, "pic_token_selection", None) is not None:
+                input_ids = forward_batch.input_ids
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )

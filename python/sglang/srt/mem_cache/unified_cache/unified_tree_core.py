@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from sglang.srt.mem_cache.radix_cache import copy_key_tokens
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -611,7 +612,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             parent_last_hash=parent.get_last_hash_value(),
             hash_values=list(node.hash_value),
             key=RadixKey(
-                array("q", node.key.raw_token_ids()),
+                copy_key_tokens(node.key.raw_token_ids()),
                 extra_key=node.key.extra_key,
                 is_bigram=node.key.is_bigram,
                 cache_salt=node.key.cache_salt,

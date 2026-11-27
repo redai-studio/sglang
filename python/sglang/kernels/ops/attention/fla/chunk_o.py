@@ -134,18 +134,24 @@ def chunk_fwd_o(
     scale: Optional[float] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_size: int = 64,
+    all_tokens_covered: bool = False,
+    out: Optional[torch.Tensor] = None,
+    chunk_indices: Optional[torch.LongTensor] = None,
 ) -> torch.Tensor:
+    """all_tokens_covered promises cu_seqlens spans every output token."""
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
     BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-    )
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    o = torch.zeros_like(v)
+    if out is not None:
+        assert all_tokens_covered, "out requires complete token coverage"
+        assert out.shape == v.shape and out.dtype == v.dtype and out.device == v.device and out.is_contiguous()
+    o = out if out is not None else (torch.empty_like(v) if all_tokens_covered else torch.zeros_like(v))
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)

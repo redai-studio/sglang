@@ -1182,7 +1182,8 @@ def build_deepseek_v4_hicache_stack(
 
 
 def build_mamba_host_pool(
-    mamba_pool, *, host_size: float, layout: str, mtp_draft_device_pools=()
+    mamba_pool, *, host_size: float, layout: str, mtp_draft_device_pools=(),
+    mamba_host_pool_cls=None,
 ):
     (pool_info,) = mamba_pool.get_device_pool_infos()
     pool_info.buffer_info.validate(layer_ids=pool_info.layer_ids)
@@ -1194,8 +1195,8 @@ def build_mamba_host_pool(
     capacity = mamba_pool.host_capacity_tokens
     if capacity is None:
         capacity = mamba_pool.size
-    return MambaPoolHost(
-        pool_info.buffer_info,
+    return (mamba_host_pool_cls or MambaPoolHost)(
+        mamba_pool if mamba_host_pool_cls is not None else pool_info.buffer_info,
         get_memory().hicache_ratio,
         host_size,
         device_capacity=capacity,

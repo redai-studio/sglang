@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.radix_cache import copy_key_tokens
 from sglang.srt.mem_cache.radix_cache import RadixKey
 
 if TYPE_CHECKING:
@@ -1078,14 +1079,14 @@ class HybridCacheController(BaseHiCacheController):
         ticket = PPPrefetchTicket(
             handle=handle,
             prefetch_key=RadixKey(
-                array("q", prefetch_key.token_ids),
+                copy_key_tokens(prefetch_key.raw_token_ids()),
                 extra_key=prefetch_key.extra_key,
                 cache_salt=prefetch_key.cache_salt,
                 is_bigram=prefetch_key.is_bigram,
             ),
             last_hash=last_hash,
             prefix_keys=list(prefix_keys) if prefix_keys else None,
-            matched_prefix_tokens=list(matched_prefix_tokens or []),
+            matched_prefix_tokens=copy_key_tokens(matched_prefix_tokens if matched_prefix_tokens is not None else (), as_list=True),
             pool_specs=tuple(
                 PPPrefetchPoolSpec.from_transfer(transfer)
                 for transfer in pool_transfers or []

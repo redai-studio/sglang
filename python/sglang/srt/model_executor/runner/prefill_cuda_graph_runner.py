@@ -163,6 +163,13 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
 
 
+def get_replay_forward_context_batch(
+    forward_batch: ForwardBatch, static_forward_batch: ForwardBatch
+) -> ForwardBatch:
+    """Select request context independently of captured replay buffers."""
+    return static_forward_batch
+
+
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
     """Align capture and replay buckets to the same TP/CP token-shard widths.
 
@@ -2155,7 +2162,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             }
         try:
             with self._prefill_forward_context(
-                static_forward_batch,
+                get_replay_forward_context_batch(forward_batch, static_forward_batch),
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
             ):
@@ -2170,6 +2177,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _execute_tc_piecewise(
         self,
+        forward_batch: ForwardBatch,
         static_forward_batch: ForwardBatch,
         static_num_tokens: int,
         raw_num_tokens: int,
@@ -2179,7 +2187,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             "tc_piecewise replay does not support a fixed prefill context size"
         )
         with self._prefill_forward_context(
-            static_forward_batch,
+            get_replay_forward_context_batch(forward_batch, static_forward_batch),
             num_tokens=static_num_tokens,
             raw_num_tokens=raw_num_tokens,
         ):
@@ -2284,6 +2292,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 )
             else:
                 output = self._execute_tc_piecewise(
+                    forward_batch,
                     static_forward_batch,
                     static_num_tokens,
                     raw_num_tokens,

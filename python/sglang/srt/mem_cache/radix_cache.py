@@ -56,6 +56,19 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
 
+def copy_key_tokens(tokens, *, as_list=False):
+    copy = getattr(tokens, "cache_key_copy", None)
+    return copy() if copy else (list(tokens) if as_list else array("q", tokens))
+
+
+def concat_key_tokens(prefix, suffix):
+    append = getattr(prefix, "cache_concat", None)
+    if append:
+        return append(suffix)
+    prepend = getattr(suffix, "cache_prepend", None)
+    return prepend(prefix) if prepend else list(prefix) + list(suffix)
+
+
 class RadixKey:
     """is_bigram=True: token_ids holds raw tokens (N+1 for N bigrams); slices share one boundary token."""
 
@@ -127,7 +140,7 @@ class RadixKey:
         if self.is_bigram:
             # bigrams [start, stop) span raw tokens [start, stop + 1);
             # empty slice -> empty raw tokens (not a dangling boundary token).
-            raw = self.token_ids[start : stop + 1] if stop > start else array("q")
+            raw = self.token_ids[start : stop + 1] if stop > start else self.token_ids[:0]
             return RadixKey(
                 raw,
                 self.extra_key,
@@ -187,7 +200,9 @@ class RadixKey:
         if offset < 0 or offset > len(other):
             raise IndexError(f"RadixKey offset out of range: {offset}")
         t0, t1 = self.token_ids, other.token_ids
-        assert type(t0) is type(t1), (type(t0), type(t1))
+        assert type(t0) is type(t1) or (
+            isinstance(t0, array) and isinstance(t1, array) and t0.typecode == t1.typecode
+        ), (type(t0), type(t1))
         n = min(self._raw_len(), other._raw_len() - offset)
 
         # Exponential search for the first diverging token: gallop in doubling
@@ -231,7 +246,10 @@ class RadixKey:
                 f"page_size={page_size}, len={len(self)}"
             )
         t = self.token_ids
-        if self.is_bigram:
+        identity_key = getattr(t, "cache_child_key", None)
+        if identity_key:
+            plain = identity_key(offset, page_size, self.is_bigram)
+        elif self.is_bigram:
             if page_size == 1:
                 plain = (t[offset], t[offset + 1])
             else:

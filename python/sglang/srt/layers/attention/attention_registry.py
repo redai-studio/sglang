@@ -241,7 +241,7 @@ def create_flashmla_backend(runner):
 
 
 @register_attention_backend("fa3")
-def create_flashattention_v3_backend(runner):
+def create_flashattention_v3_backend(runner, *, backend_cls=None):
 
     major, minor = get_device_capability()
     if not _is_musa:
@@ -253,7 +253,7 @@ def create_flashattention_v3_backend(runner):
             FlashAttentionBackend,
         )
 
-        return FlashAttentionBackend(runner)
+        return (backend_cls or FlashAttentionBackend)(runner)
     else:
         assert major == 3 and minor >= 1, (
             "FlashAttention v3 Backend requires MP>=31. "
@@ -267,7 +267,7 @@ def create_flashattention_v3_backend(runner):
 
 
 @register_attention_backend("fa4")
-def create_flashattention_v4_backend(runner):
+def create_flashattention_v4_backend(runner, *, backend_cls=None):
     if "DiffusionGemmaForBlockDiffusion" in runner.model_config.hf_config.architectures:
         from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
@@ -276,7 +276,7 @@ def create_flashattention_v4_backend(runner):
         FlashAttentionBackend,
     )
 
-    return FlashAttentionBackend(runner, fa_impl_ver=4)
+    return (backend_cls or FlashAttentionBackend)(runner, fa_impl_ver=4)
 
 
 @register_attention_backend("trtllm_mha")
@@ -357,7 +357,9 @@ def create_minicpm_flashinfer_backend(runner):
     return MiniCPMSparseBackend(runner, use_flashinfer=True)
 
 
-def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBackend"):
+def attn_backend_wrapper(
+    runner: "ModelRunner", full_attn_backend: "AttentionBackend", *, hybrid_backend_factory=None
+):
     """
     Wrapper for special models like hybrid GDN, so we don't
     need to change the code of the original attention backend.
@@ -565,7 +567,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             full_attn_layers = [0]
         else:
             full_attn_layers = cfg.full_attention_layer_ids
-        return hybrid_backend_cls(
+        return (hybrid_backend_factory or hybrid_backend_cls)(
             full_attn_backend, linear_attn_backend, full_attn_layers
         )
 

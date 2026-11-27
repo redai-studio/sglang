@@ -332,7 +332,8 @@ def test_scan_missing_a_direct_source_is_rejected(tmp_path):
     assert cache._covers_direct_sources(entries=entries, direct_sources=[str(other)])
 
 
-def test_build_directory_entries_are_dropped(tmp_path):
+@pytest.mark.parametrize("use_symlink", [False, True])
+def test_build_directory_entries_are_dropped(tmp_path, use_symlink):
     """The generated translation unit is not a dependency of itself.
 
     Its path is unstable and its contents are already a function of inputs the
@@ -341,6 +342,10 @@ def test_build_directory_entries_are_dropped(tmp_path):
     build_dir = (tmp_path / "build").resolve()
     generated = _write(build_dir / "cuda.cu", "// generated")
     outside = _write(tmp_path / "real.h", "// real")
+    if use_symlink:
+        alias = tmp_path / "build_alias"
+        alias.symlink_to(build_dir, target_is_directory=True)
+        build_dir = alias
     entries = cache._to_entries(dependencies=[generated, outside], build_dir=build_dir)
     assert [entry.relpath for entry in entries] == [str(outside)]
 

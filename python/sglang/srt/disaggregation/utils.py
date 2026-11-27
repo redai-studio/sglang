@@ -1552,6 +1552,12 @@ def setup_state_kv_args(
             # Global layer ids let the sender pair src/dst entries when the
             # prefill PP stage registers only its own subset of mamba layers.
             layer_ids = token_to_kv_pool.get_state_layer_ids()
+            pd_entries = getattr(
+                token_to_kv_pool.mamba_pool, "get_pic_mamba_pd_entry_indices", None
+            )
+            kv_args.pic_mamba_pd_entry_indices = (
+                pd_entries() if pd_entries is not None else None
+            )
             append_state_component(
                 kv_args,
                 StateType.MAMBA,

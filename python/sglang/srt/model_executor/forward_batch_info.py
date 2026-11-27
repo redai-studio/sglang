@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 
+from nebula.integrations.sglang.execution.segment_forward import PICForwardBatch
+
 from sglang.kernels.ops.attention.clamp_position import clamp_position
 from sglang.kernels.ops.attention.position import compute_position_triton
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -488,7 +490,7 @@ class NgramEmbeddingInfo:
 
 
 @dataclass
-class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+class ForwardBatch(ForwardBatchDeepSeekMHAMixin, PICForwardBatch):
     """Store all inputs of a forward pass."""
 
     # === Required core inputs (no default; input_ids / req_pool_indices / seq_lens / out_cache_loc are borrowed from ScheduleBatch) ===
@@ -1091,6 +1093,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if _is_npu and get_parallel().dcp_enabled and not model_runner.is_draft_worker:
             ret.origin_out_cache_loc = ret.out_cache_loc
         ret._maybe_init_non_generation_fields(batch)
+        ret.init_pic_metadata(batch)
 
         device = model_runner.device
 
@@ -1205,6 +1208,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
+            ret.init_pic_positions(batch, device)
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
@@ -1604,7 +1608,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_input = mm_inputs[batch_idx]
             extend_seq_len = extend_lens[batch_idx]
             extend_prefix_len = prefix_lens[batch_idx]
-            if mm_input is None or rl_on_policy_target is not None:
+            pic_pos = getattr(batch.reqs[batch_idx], "pic_miss_token_positions", None)
+            if pic_pos is not None:
+                mrope_positions = pic_pos.reshape(1, -1).repeat(3, 1)
+            elif mm_input is None or rl_on_policy_target is not None:
                 # text only
                 mrope_positions = (
                     torch.arange(

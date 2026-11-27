@@ -30,6 +30,9 @@ from typing import TYPE_CHECKING, List, Optional
 import numpy as np
 import torch
 
+from nebula.integrations.sglang.diagnostics.pic_perf import queue_forward_events, record_forward_metadata
+from nebula.integrations.sglang.transfer.transport import setup_host_kv_args
+
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -332,6 +335,8 @@ class PrefillBootstrapQueue:
             req_to_token_pool=req_to_token_pool,
         )
 
+        setup_host_kv_args(kv_args, getattr(self.scheduler, "tree_cache", None))
+
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager_kwargs = (
             {"dcp_remote_decode_layout": dcp_remote_decode_layout}
@@ -446,6 +451,9 @@ class PrefillBootstrapQueue:
         if len(req.origin_input_ids) > self.max_total_num_tokens:
             message = f"Request {req.rid} exceeds the maximum number of tokens: {len(req.origin_input_ids)} > {self.max_total_num_tokens}"
             logger.error(message)
+            from nebula.integrations.sglang.transfer.scatter_xfer import terminalize_pic_combine
+
+            terminalize_pic_combine(self.scheduler, req)
             req.time_stats.trace_ctx.abort(abort_info={"reason": message})
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)
             self.scheduler.output_streamer.stream_output([req], req.return_logprob)
@@ -589,7 +597,11 @@ class SchedulerDisaggregationPrefillMixin:
         finalizes optimistic requests whose bootstrap completed so they skip
         the post-forward bootstrap check.
         """
-        candidates = [req for req in self.waiting_queue if not is_aborted(req)]
+        candidates = [
+            req
+            for req in self.waiting_queue
+            if not is_aborted(req) and req.disagg_kv_sender is not None
+        ]
         if not candidates:
             return
         polls = poll_and_all_reduce_attn_cp_tp_group(
@@ -667,6 +679,7 @@ class SchedulerDisaggregationPrefillMixin:
 
             # Receive requests
             self.ingest_requests()
+            self._pic_drain()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -755,6 +768,7 @@ class SchedulerDisaggregationPrefillMixin:
             received_inputs = self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
             )
+            self._pic_drain()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
@@ -925,11 +939,14 @@ class SchedulerDisaggregationPrefillMixin:
             if extend_logprob_start_len < extend_input_len:
                 logprob_pt += extend_input_len - extend_logprob_start_len
 
+        pic_fwd_kwargs = []
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
+                if result.fpm_start_event is not None:
+                    record_forward_metadata(req, pic_fwd_kwargs)
 
                 # Its KV never landed: abort instead of sending it to decode.
                 if req.discard_output_reason is not None:
@@ -988,6 +1005,11 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
 
                 self.checkpoint_disagg_prefill(req)
+                if (
+                    getattr(req, "pic_scatter_single_seg", False)
+                    or getattr(req, "is_pic_combine", False)
+                ) and self._pic_finish_disagg_prefill(req):
+                    continue
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1027,12 +1049,23 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
-                    self.send_kv_chunk(req, last_chunk=True)
+                    indices = getattr(req, "_pic_pd_transfer_indices", None) if copy_done is not None else None
+                    if indices is None:
+                        self.send_kv_chunk(req, last_chunk=True)
+                    else:
+                        self.send_kv_chunk(req, last_chunk=True, transfer_indices=indices)
+                        req._pic_pd_transfer_indices = None
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
                 # being chunked reqs' prefill is not finished
                 req.inflight_middle_chunks -= 1
+                if getattr(req, "_pic_compute_done_deferred", False):
+                    from nebula.integrations.sglang.transfer.scatter_xfer import (
+                        emit_deferred_pic_compute_done_once,
+                    )
+
+                    emit_deferred_pic_compute_done_once(self, req)
 
                 # Still chunking iff its next chunk was launched: either it is
                 # still self.chunked_req, or its final chunk (extend_end
@@ -1102,6 +1135,8 @@ class SchedulerDisaggregationPrefillMixin:
             can_run_cuda_graph=can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
         )
+        if pic_fwd_kwargs:
+            queue_forward_events(self, batch, result, pic_fwd_kwargs)
         self.maybe_send_health_check_signal()
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -1191,6 +1226,11 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
+                # Another rank can fail while this rank still owns submitted DMA.
+                if getattr(req.disagg_kv_sender, "is_transfer_active", lambda: False)():
+                    req.disagg_kv_sender.abort()
+                    undone_reqs.append(req)
+                    continue
                 self.handle_inflight_transfer_failure(req)
                 done_reqs.append(req)
             else:
@@ -1296,6 +1336,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # Transport notification is best effort; local ownership must
                 # still be released or the next idle invariant check will fail.
                 logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+            if getattr(sender, "is_transfer_active", lambda: False)():
+                if req not in self.disagg_prefill_inflight_queue:
+                    self.disagg_prefill_inflight_queue.append(req)
+                return False
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
@@ -1324,6 +1368,9 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+        from nebula.integrations.sglang.transfer.scatter_xfer import terminalize_pic_combine
+
+        terminalize_pic_combine(self, req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
@@ -1456,6 +1503,7 @@ class SchedulerDisaggregationPrefillMixin:
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        transfer_indices=None,
     ) -> None:
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
@@ -1468,17 +1516,21 @@ class SchedulerDisaggregationPrefillMixin:
                 state_indices = state_indices_for_request(self, req, end_idx)
                 value = computer.compute(page_indices_gpu, state_indices)
             self.disagg_metadata_buffers.set_kv_checksum(req, value)
-        self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        self._send_kv_chunk(
+            req, last_chunk=last_chunk, end_idx=end_idx, transfer_indices=transfer_indices
+        )
 
     def _send_kv_chunk(
         self: Scheduler,
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        transfer_indices=None,
     ) -> None:
         """
         Send a prefilled chunk to the decode server
         """
+        assert transfer_indices is None or last_chunk
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -1520,6 +1572,8 @@ class SchedulerDisaggregationPrefillMixin:
             c128_seq_len = transfer_input_len
 
             def _mamba_payload():
+                if transfer_indices is not None:
+                    return [transfer_indices[1].numpy()]
                 return [
                     self.req_to_token_pool.translate_mamba_indices(
                         self.req_to_token_pool.req_index_to_mamba_index_mapping[
@@ -1640,9 +1694,10 @@ class SchedulerDisaggregationPrefillMixin:
 
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
-            raw_kv_indices = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, seg_start:seg_end
-            ]
+            raw_kv_indices = (
+                self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, seg_start:seg_end]
+                if transfer_indices is None else transfer_indices[0][seg_start:seg_end]
+            )
             # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
             # physical ones. Per segment, since each is its own gather.
             kv_indices = (

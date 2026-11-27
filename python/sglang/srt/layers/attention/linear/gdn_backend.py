@@ -3,6 +3,9 @@ from typing import Optional, Tuple, Union
 import msgspec
 import torch
 
+from nebula.integrations.sglang.attention.gdn import GDNPICMixin
+from nebula.integrations.sglang.diagnostics import layer_dump as _diag_dump
+
 from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
@@ -513,7 +516,7 @@ class GDNKernelDispatcher:
         )
 
 
-class GDNAttnBackend(MambaAttnBackendBase):
+class GDNAttnBackend(GDNPICMixin, MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
     needs_cpu_seq_lens: bool = False
@@ -1164,6 +1167,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
         else:
             g, beta = self._prefill_gates(layer, a, b)
+            _diag_dump.dump_qkvgb(
+                layer.layer_id, "base", query[0], key[0], value[0], g[0], beta[0]
+            )
             h_track_buf = None
             if (
                 forward_metadata.has_mamba_track_mask
@@ -1225,6 +1231,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata,
                     h_track_buf=h_track_buf,
                 )
+
+            _diag_dump.capture_ssm_state(
+                layer.layer_id, "base_ssm_final", ssm_states, cache_indices
+            )
+            _diag_dump.dump_o(layer.layer_id, "base", core_attn_out)
 
         return core_attn_out
 

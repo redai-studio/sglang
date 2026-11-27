@@ -3,6 +3,11 @@ import math
 
 import torch
 
+from nebula.integrations.sglang.attention.lightning import (
+    LightningPICMixin,
+    init_lightning_backend,
+)
+
 from sglang.kernels.ops.attention.linear.lightning_attn import (
     BailingLinearKernel,
     linear_decode_forward_triton,
@@ -23,7 +28,7 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 
 
-class LightningAttentionBackend(MambaAttnBackendBase):
+class LightningAttentionBackend(LightningPICMixin, MambaAttnBackendBase):
     """
     Note about the init:
     - If no spec decoding
@@ -91,6 +96,7 @@ class LightningAttentionBackend(MambaAttnBackendBase):
         logger.info(
             f"linear_backend for linear attention in hybrid_linear_backend: {self.linear_backend}"
         )
+        init_lightning_backend(self)
 
     def init_forward_metadata_out_graph(
         self,
@@ -466,7 +472,7 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             o = self._decode_infer(q, k, v, ssm_states, cache_indices, metadata, layer)
         elif self.linear_backend == "seg_la":
             o = self._linear_attention_entry(
-                q, k, v, ssm_states, cache_indices, metadata, layer
+                q, k, v, ssm_states, cache_indices, metadata, layer,
             )
         else:
             raise ValueError(

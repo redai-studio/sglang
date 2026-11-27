@@ -543,7 +543,7 @@ class MambaPool:
                 v = getattr(self, name)
                 if v is None:
                     kwargs[name] = None
-                elif name in ("conv", "intermediate_conv_window"):
+                elif isinstance(v, list):
                     kwargs[name] = [conv[layer] for conv in v]
                 else:
                     kwargs[name] = v[layer]
@@ -961,7 +961,7 @@ class MambaPool:
                         for conv_shape in dense_conv_shapes
                     ]
                     self._intermediate_conv_window_phys = intermediate_conv_window_cache
-                self.mamba_cache = self.SpeculativeState(
+                self.mamba_cache = self._make_state(
                     conv=conv_state,
                     temporal=temporal_state,
                     intermediate_ssm=intermediate_ssm_state_cache,
@@ -989,7 +989,7 @@ class MambaPool:
                     f"intermediate_conv_window_cache size: {get_tensor_size_bytes(self._intermediate_conv_window_phys) / GB:.2f}GB "
                 )
             else:
-                self.mamba_cache = self.State(
+                self.mamba_cache = self._make_state(
                     conv=conv_state,
                     temporal=temporal_state,
                     replayssm_d=replayssm_d,
@@ -1068,6 +1068,10 @@ class MambaPool:
         self.conv_shard_groups = getattr(cache_params.shape, "conv_shard_groups", None)
         self.conv_slice_axis = getattr(cache_params.shape, "conv_slice_axis", 0)
         self._warmup_fused_copy_slot_kernel()
+
+    def _make_state(self, **state_fields) -> State:
+        state_cls = self.SpeculativeState if "intermediate_ssm" in state_fields else self.State
+        return state_cls(**state_fields)
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         """Checkpoint buffers for host transfer, excluding speculative work space."""

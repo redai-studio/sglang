@@ -20,6 +20,10 @@ from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
+
+from nebula.integrations.sglang.execution.segment_forward import pic_rope_positions
+from nebula.integrations.sglang.diagnostics.layer_dump import capture_layer
+from nebula.integrations.sglang.diagnostics.attention import dump_attention_context, dump_attention_inputs
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
@@ -1224,7 +1228,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        hidden_states = ffn_exit.finish(hidden_states)
+        capture_layer(self.layer_id, "linear", hidden_states, forward_batch)
+        return hidden_states
 
 
 class Qwen3_5AttentionDecoderLayer(nn.Module):
@@ -1567,13 +1573,22 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
+        hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        positions = pic_rope_positions(positions, hs, forward_batch)
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
 
+        dump_attention_inputs(
+            self.layer_id, positions, q, k, v, forward_batch,
+            self.num_heads, self.num_kv_heads, self.head_dim,
+        )
         attn_output = self.attn(q, k, v, forward_batch)
+        dump_attention_context(
+            self.layer_id, positions, q, forward_batch, self.num_heads, self.head_dim,
+        )
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
@@ -1603,7 +1618,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
-        if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
+        if os.environ.get("PIC_DIAG_DISABLE_FULL_ATTN") == "1":
+            hidden_states = torch.zeros_like(hs)
+        elif not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -1622,7 +1639,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        hidden_states = ffn_exit.finish(hidden_states)
+        capture_layer(self.layer_id, "full", hidden_states, forward_batch)
+        return hidden_states
 
 
 ALL_DECODER_LAYER_TYPES = {

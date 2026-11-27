@@ -2318,7 +2318,7 @@ def _execute_server_warmup(server_args: ServerArgs):
     # A language-only worker may advertise VLM capability for encoder
     # disaggregation, but its local warmup must stay on the text path.
     is_vlm = (
-        bool(model_info.get("has_image_understanding", False))
+        (bool(model_info.get("has_image_understanding", False)) and not resolving_view(server_args).pic_enable)
         and not get_disagg().language_only
         and not get_disagg().language_model_only
         and not get_exec().features.enable_encoder_swa_bounded_replay

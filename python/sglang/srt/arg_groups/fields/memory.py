@@ -89,7 +89,7 @@ class Memory(msgspec.Struct):
     ] = False
     radix_cache_backend: A[
         Optional[str],
-        "Name of a radix-cache backend previously registered via register_radix_cache_backend. Omit this flag to use the built-in default cache selection chain.",
+        Arg(help="Name of a registered radix-cache backend; omit for built-in selection.", resolvable=True),
     ] = None
 
     # -------------------------------------------------------------------------
@@ -116,12 +116,14 @@ class Memory(msgspec.Struct):
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
     ] = 0.8
     hicache_write_policy: A[
-        str,
+        Optional[str],
         Arg(
             help="The write policy of hierarchical cache.",
-            choices=["write_back", "write_through", "write_through_selective"],
+            choices=["write_back", "write_through", "write_through_selective", "write_through_lru"],
+            resolvable=True,
         ),
-    ] = "write_through"
+    ] = None
+    hicache_write_lru_size: A[int, "Maximum number of pending write-through cache entries."] = 8
     hicache_io_backend: A[
         str,
         Arg(

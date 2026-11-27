@@ -55,6 +55,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PrefetchOperation,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.radix_cache import copy_key_tokens, concat_key_tokens
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -282,6 +283,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
+        self.foreign_ack_handler = None
         self.host_pool_group = None  # set by attach_hybrid_pool_to_unified_cache
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
@@ -1712,6 +1714,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _finish_write_through_ack(self, ack_id: int) -> None:
+        if self.foreign_ack_handler is not None and self.foreign_ack_handler(ack_id):
+            return
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.finish_backup_ack(ack_id)
             return
@@ -2102,7 +2106,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 None,
                 CacheTransferPhase.PREFETCH,
                 prefix_key=RadixKey(
-                    array("q", matched_prefix_tokens or ()),
+                    copy_key_tokens(matched_prefix_tokens if matched_prefix_tokens is not None else ()),
                     extra_key=extra_key,
                     is_bigram=self.tree_core.is_eagle,
                     cache_salt=cache_salt,
@@ -2825,7 +2829,7 @@ class UnifiedRadixCache(BasePrefixCache):
         prefix_tokens, extra_key, cache_salt = prefix_ctx
         # Prefix context excludes the boundary token; the suffix owns it even
         # when all FULL pages are trimmed and only sidecars remain to fetch.
-        new_prefix_tokens = prefix_tokens + list(old_key.token_ids[:trim_tokens])
+        new_prefix_tokens = concat_key_tokens(prefix_tokens, old_key.token_ids[:trim_tokens])
         self.buffer_pipeline._prefetch_prefix_ctx[request] = (
             new_prefix_tokens,
             extra_key,
@@ -3340,7 +3344,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 for ack in cc.ack_write_queue:
                     ack.finish_event.synchronize()
                     for ack_id in ack.node_ids:
-                        if ack_id in self.ongoing_write_through:
+                        if ack_id < 0 or ack_id in self.ongoing_write_through:
                             self._finish_write_through_ack(ack_id)
                     self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
@@ -3410,6 +3414,8 @@ class UnifiedRadixCache(BasePrefixCache):
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
+                if self.foreign_ack_handler is not None and self.foreign_ack_handler(ack_id):
+                    continue
                 if (
                     self.buffer_pipeline is not None
                     and self.buffer_pipeline.try_finish_load_back(ack_id)

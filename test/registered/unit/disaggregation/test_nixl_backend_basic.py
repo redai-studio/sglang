@@ -539,6 +539,8 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
 class TestNixlAbortHandling(CustomTestCase):
     def _make_manager(self, request_status=None):
         mgr = object.__new__(NixlKVManager)
+        mgr.deferred_bootstrap = None
+        mgr._staging_outstanding = {}
         mgr.request_status = dict(request_status or {})
         mgr._connect = MagicMock()
         mgr.failure_lock = threading.Lock()
@@ -630,6 +632,8 @@ class TestNixlUpdateStatus(CustomTestCase):
 class TestNixlTransferWorker(CustomTestCase):
     def _make_manager(self, room):
         mgr = object.__new__(NixlKVManager)
+        mgr._worker_handles = threading.local()
+        mgr.deferred_bootstrap = None
         mgr.request_status = {room: KVPoll.WaitingForInput}
         mgr.transfer_infos = {
             room: {
@@ -683,7 +687,7 @@ class TestNixlTransferWorker(CustomTestCase):
             mgr.update_status(room, KVPoll.Failed)
             return "DONE"
 
-        mgr.agent = SimpleNamespace(check_xfer_state=check_xfer_state)
+        mgr.agent = SimpleNamespace(transfer=lambda _: "PROC", check_xfer_state=check_xfer_state)
         return mgr
 
     def _make_chunk(self, room, prefill_kv_indices, is_last_chunk):
@@ -707,7 +711,7 @@ class TestNixlTransferWorker(CustomTestCase):
     ):
         room = 21
         mgr = self._make_manager(room)
-        mgr.send_aux = MagicMock(return_value="aux_handle")
+        mgr.send_aux = MagicMock(side_effect=lambda *args: mgr._post_xfer("aux_handle", "post aux"))
         chunk = self._make_chunk(room, [], is_last_chunk=True)
 
         self._run_worker_once(mgr, chunk)
@@ -723,7 +727,7 @@ class TestNixlTransferWorker(CustomTestCase):
     ):
         room = 22
         mgr = self._make_manager(room)
-        mgr.send_kvcache = MagicMock(return_value="kv_handle")
+        mgr.send_kvcache = MagicMock(side_effect=lambda *args, **kwargs: mgr._post_xfer("kv_handle", "post KV"))
         chunk = self._make_chunk(room, [1], is_last_chunk=False)
 
         self._run_worker_once(mgr, chunk)
@@ -786,8 +790,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
         def send_kvcache_dcp(*args, **kwargs):
             submitted.append((args[0], args[-1]))
-            # One handle per transfer part; the worker extends its handle list.
-            return [f"handle-{args[0]}"]
+            return [mgr._post_xfer(f"handle-{args[0]}", "post DCP KV")]
 
         mgr.send_kvcache_dcp = MagicMock(side_effect=send_kvcache_dcp)
         submitted_counts_at_poll = []
@@ -796,7 +799,7 @@ class TestNixlTransferWorker(CustomTestCase):
             submitted_counts_at_poll.append(len(submitted))
             return "DONE"
 
-        mgr.agent = SimpleNamespace(check_xfer_state=check_xfer_state)
+        mgr.agent = SimpleNamespace(transfer=lambda _: "PROC", check_xfer_state=check_xfer_state)
         chunk = self._make_chunk(room, [1], is_last_chunk=False)
         chunk.num_kv_tokens = 4
 
@@ -1494,6 +1497,8 @@ class ReloadFakeAgent:
 class TestNixlInvalidatedPeerReload(CustomTestCase):
     def _make_manager(self, peers):
         mgr = object.__new__(NixlKVManager)
+        mgr._worker_handles = threading.local()
+        mgr.deferred_bootstrap = None
         mgr.agent = ReloadFakeAgent()
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.is_mla_backend = False
@@ -1584,7 +1589,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
                 disconnect.discard(peer)
                 mgr.agent.remove_remote_agent(peer)
                 raise RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
-            return peer, mgr.agent.sections[peer]
+            return mgr._post_xfer((peer, mgr.agent.sections[peer]), "post aux")
 
         mgr.send_aux = send_aux
         # The sender clears a room as soon as it sees it failed.

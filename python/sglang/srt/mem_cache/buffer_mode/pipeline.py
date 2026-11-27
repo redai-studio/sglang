@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.radix_cache import copy_key_tokens, concat_key_tokens
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
 from sglang.srt.mem_cache.unified_cache.cache_action import RebuildFullToSWAMapping
@@ -1293,11 +1294,11 @@ class BufferModePipeline:
         assert matched_len + remaining_full_tokens > 0, (
             f"empty prefetch span: {request.rid}"
         )
-        full_key_tokens = array("q", prefix_tokens)
+        full_key_tokens = copy_key_tokens(prefix_tokens)
         if remaining_full_tokens or self._cache.tree_core.is_eagle:
             info = self._cache.ongoing_prefetch[request]
             raw_len = remaining_full_tokens + int(info.prefetch_key.is_bigram)
-            full_key_tokens.extend(info.prefetch_key.token_ids[:raw_len])
+            full_key_tokens = copy_key_tokens(concat_key_tokens(full_key_tokens, info.prefetch_key.token_ids[:raw_len]))
         cache = self._cache
         full_key = RadixKey(
             full_key_tokens,
@@ -1364,8 +1365,8 @@ class BufferModePipeline:
             return False
         prefix_tokens, _, _ = self._prefetch_prefix_ctx[request]
         span_key = info.prefetch_key
-        full_tokens = array("q", prefix_tokens)
-        full_tokens.extend(span_key[:span_tokens].token_ids)
+        full_tokens = copy_key_tokens(prefix_tokens)
+        full_tokens = copy_key_tokens(concat_key_tokens(full_tokens, span_key[:span_tokens].token_ids))
         key = RadixKey(
             full_tokens,
             extra_key=span_key.extra_key,
@@ -1386,7 +1387,7 @@ class BufferModePipeline:
         prefetch enqueue; consumed at staging commit to build the full-span
         tree key, and by try_lock_anchor to re-match a stale anchor."""
         self._prefetch_prefix_ctx[request] = (
-            list(matched_prefix_tokens or []),
+            copy_key_tokens(matched_prefix_tokens if matched_prefix_tokens is not None else (), as_list=True),
             extra_key,
             cache_salt,
         )
@@ -1397,7 +1398,7 @@ class BufferModePipeline:
     def prefetch_prefix_key(self, request: CacheRequestHandle) -> RadixKey:
         prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
         return RadixKey(
-            array("q", prefix_tokens),
+            copy_key_tokens(prefix_tokens),
             extra_key=extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=cache_salt,
@@ -1585,10 +1586,9 @@ class BufferModePipeline:
         key = info.prefetch_key
         return _StagedPrefetch(
             request=request,
-            key_tokens=array(
-                "q",
-                prefix_tokens + list(key.token_ids[: num_tokens + int(key.is_bigram)]),
-            ),
+            key_tokens=copy_key_tokens(concat_key_tokens(
+                prefix_tokens, key.token_ids[: num_tokens + int(key.is_bigram)]
+            )),
             extra_key=key.extra_key,
             cache_salt=key.cache_salt,
             matched_len=len(prefix_tokens),

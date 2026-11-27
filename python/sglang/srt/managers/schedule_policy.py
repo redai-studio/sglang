@@ -350,6 +350,7 @@ class SchedulePolicy:
             extra_key = r.extra_key
             cache_salt = r.cache_salt
             match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+            prefix_ids = r.origin_input_ids + r.output_ids
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -1173,14 +1174,19 @@ class PrefillAdder:
         return req if truncated else None
 
     @contextmanager
-    def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
+    def _lock_node(
+        self, last_node: TreeNode, *, lock_host: bool = False, req: Optional[Req] = None
+    ):
         host_lock_params = (
             self.tree_cache.inc_host_lock_ref(last_node).to_dec_params()
             if lock_host
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
+            lock = (
+                self.tree_cache.temporary_match_lock(req) if req is not None
+                else self.tree_cache.lock(last_node)
+            )
             try:
                 yield None
             finally:
@@ -1369,7 +1375,7 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node, req=req):
             admission = self._select_prefill_admission(
                 req,
                 total_tokens=total_tokens,
@@ -1588,7 +1594,7 @@ class PrefillAdder:
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
-        req.lock = self.tree_cache.lock(req.last_node)
+        req.lock = self.tree_cache.lock_request(req)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req

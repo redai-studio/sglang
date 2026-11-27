@@ -15,6 +15,8 @@ from typing import (
 import numpy as np
 import torch
 
+from nebula.integrations.sglang.serving.scheduler import NebulaBatchResultMixin
+
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
@@ -94,7 +96,7 @@ def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
-class SchedulerBatchResultProcessor:
+class SchedulerBatchResultProcessor(NebulaBatchResultMixin):
     is_generation: bool
     disaggregation_mode: DisaggregationMode
     enable_overlap: bool
@@ -392,6 +394,7 @@ class SchedulerBatchResultProcessor:
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
                         checkpoint_kv_cache(req, self.tree_cache)
+                        self._pic_process_prefill_result(req)
                         if get_memory().enable_hisparse:
                             self.hisparse_coordinator.admit_request_into_staging(req)
 
@@ -426,6 +429,7 @@ class SchedulerBatchResultProcessor:
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
+                    self._pic_chunked_compute_done(req)
                     # There is only at most one request being currently chunked.
                     # Because this request does not finish prefill,
                     # we don't want to stream the request currently being chunked.
@@ -493,9 +497,11 @@ class SchedulerBatchResultProcessor:
                         req.time_stats.set_completion_time()
                     else:
                         checkpoint_kv_cache(req, self.tree_cache)
+                        self._pic_process_prefill_result(req)
                 else:
                     # being chunked reqs' prefill is not finished
                     req.inflight_middle_chunks -= 1
+                    self._pic_chunked_compute_done(req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
         self.token_to_kv_pool_allocator.free_group_end()

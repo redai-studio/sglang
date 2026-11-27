@@ -505,7 +505,12 @@ class ServerArgs:
 # Collect input fields only; field_order.py preserves positional argument order.
 
 
+from nebula.integrations.sglang.server_args import PICServerArgs, register_resolution_hooks
+
+register_resolution_hooks()
+
 _INPUT_NAMESPACES = [
+    PICServerArgs,
     Model,
     ExecDeterministic,
     ExecDllm,

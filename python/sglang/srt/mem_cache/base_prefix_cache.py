@@ -158,6 +158,8 @@ class EvictParams:
     num_tokens: int = 0
     swa_num_tokens: int = 0
     mamba_num: int = 0
+    host_backed_only: bool = False
+    device_backed_only: bool = False
 
 
 @dataclasses.dataclass
@@ -315,6 +317,7 @@ class MatchResult(NamedTuple):
     full_kv_hit_length: int = 0
     # Actions the Controller applies: CacheActions itself, ComponentActions routed to the owning component.
     cache_actions: Sequence[CacheAction | ComponentAction] = ()
+    pic_segment_entries: Optional[list] = None
 
 
 def zero_match_result(
@@ -528,6 +531,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def lock(self, node: Any) -> Optional[TreeLock]:
         """Take a tree lock on ``node`` for one holder; ``unlock`` releases it."""
         return TreeLock(node, self.inc_lock_ref(node).to_dec_params())
+
+    def lock_request(self, req: Req) -> Optional[TreeLock]:
+        return self.lock(req.last_node)
+
+    def temporary_match_lock(self, req: Req) -> Optional[TreeLock]:
+        return self.lock(req.last_node)
 
     def unlock(self, lock: Optional[TreeLock]) -> None:
         if lock is not None:

@@ -605,6 +605,7 @@ class Qwen3MoeAttention(nn.Module):
         )
 
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.attn.rotary_emb = self.rotary_emb
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.alt_stream = alt_stream
 

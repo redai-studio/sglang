@@ -28,6 +28,7 @@ from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
+from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -55,6 +56,8 @@ suppress_noisy_warnings()
 import psutil  # isort: skip
 import setproctitle
 import torch
+
+from nebula.integrations.sglang.serving.scheduler import NebulaSchedulerMixin
 import torch.distributed
 from torch.distributed import barrier
 
@@ -148,6 +151,7 @@ from sglang.srt.managers.io_struct import (
     FlushCacheReqInput,
     FreezeGCReq,
     GetInternalStateReq,
+    PicScatterHandleReq,
     GetWeightsByNameReqInput,
     HealthCheckOutput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
@@ -440,6 +444,7 @@ _is_hip = is_hip()
 
 
 class Scheduler(
+    NebulaSchedulerMixin,
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
     SchedulerMultiplexMixin,
@@ -603,6 +608,8 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        if resolving_view(self.server_args).pic_enable:
+            self._pic_init_dummy_ids()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -1749,6 +1756,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (PicScatterHandleReq, self.handle_pic_scatter_handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
@@ -2858,6 +2866,8 @@ class Scheduler(
                 seq_length = len(recv_req.input_embeds)
                 recv_req.input_ids = array("q", [1]) * seq_length
 
+            from nebula.integrations.sglang.serving.request import attach_request
+
             is_beam = BeamCoordinator.request_beam_width(recv_req) > 1
             req = Req(
                 recv_req.rid,
@@ -2907,6 +2917,7 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            attach_request(req, recv_req, self.server_args)
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -2925,6 +2936,7 @@ class Scheduler(
                 # Invalid request for disaggregated mode
                 if (
                     recv_req.bootstrap_room is None
+                    and not req.pic_scatter_single_seg
                     and self.transfer_backend != TransferBackend.FAKE
                 ):
                     error_msg = (
@@ -2936,6 +2948,7 @@ class Scheduler(
                         recv_req.time_stats.trace_ctx.abort(
                             abort_info={"reason": error_msg}
                         )
+                    self._pic_terminalize_before_forward(req, error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.output_streamer.stream_output([req], req.return_logprob)
                     return
@@ -3002,6 +3015,7 @@ class Scheduler(
             return
 
         if error_msg := self.validate_dllm_request(req):
+            self._pic_terminalize_before_forward(req, error_msg)
             abort_req = _make_abort_req(
                 req,
                 finished_reason={
@@ -3354,6 +3368,8 @@ class Scheduler(
         if not self._set_or_validate_priority(req):
             self._release_aborted_request(req)
             return
+        if self._pic_enqueue_request(req, is_retracted):
+            return
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
@@ -3402,6 +3418,7 @@ class Scheduler(
             and req.priority is not None
             and self.abort_on_priority_when_disabled
         ):
+            self._pic_terminalize_before_forward(req, "Using priority is disabled for this server.")
             abort_req = _make_abort_req(
                 req,
                 finished_reason={
@@ -3415,8 +3432,11 @@ class Scheduler(
             return False
         return True
 
-    def _release_aborted_request(self, req: Req) -> None:
+    def _release_aborted_request(
+        self, req: Req, message: str = "Request aborted before forward."
+    ) -> None:
         """Drop the cache-side state an aborted request left behind."""
+        self._pic_terminalize_before_forward(req, message)
         req.release_mm_inputs_on_abort()
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         if req.session is not None and req.session.streaming:
@@ -3676,6 +3696,9 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
+        if self._pic_abort_chunked_request(req):
+            return
+
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
@@ -3766,6 +3789,7 @@ class Scheduler(
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
+        self._pic_drain()
         self.process_pending_chunked_abort()
         self._process_hicache_events()
 
@@ -4008,6 +4032,7 @@ class Scheduler(
             running_batch,
             processed_tokens=self.processed_tokens_counter,
         )
+        self._pic_prioritize_combines()
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4077,9 +4102,14 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        scatter_hashes = self._pic_active_scatter_hashes(adder)
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                continue
+
+            scatter_hash, duplicate = self._pic_check_scatter_admission(req, scatter_hashes)
+            if duplicate:
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -4148,6 +4178,12 @@ class Scheduler(
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if (
+                scatter_hash is not None
+                and adder.can_run_list
+                and req is adder.can_run_list[-1]
+            ):
+                scatter_hashes.add(scatter_hash)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -5201,6 +5237,10 @@ class Scheduler(
             # Grammar queue and prefill inflight queue may not produce batch
             # results instantly, but they still indicate the server is not idle.
             idle &= len(self.grammar_manager.grammar_queue) == 0
+            # PIC barrier-less scatter: a quarantined dst slot may still receive a
+            # late source WRITE; the pool must not be flushed/reused until it
+            # drains (reclaimed on notif or at the 600s fence).
+            idle &= not getattr(self, "_pic_scatter_quarantine", None)
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 idle &= len(self.disagg_prefill_inflight_queue) == 0
                 idle &= len(self.disagg_prefill_bootstrap_queue.queue) == 0
@@ -5377,9 +5417,14 @@ class Scheduler(
         return success
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
-        return self.internal_state.get_internal_state(recv_req)
+        result = self.internal_state.get_internal_state(recv_req)
+        self._pic_add_cache_residency(result.internal_state)
+        return result
 
     def set_internal_state(self, recv_req: SetInternalStateReq):
+        pic_update = self._pic_update_cache_partition(recv_req.server_args)
+        if pic_update is not None:
+            return pic_update
         return self.internal_state.set_internal_state(recv_req)
 
     def save_remote_model(self, **kwargs):
@@ -5456,6 +5501,11 @@ class Scheduler(
         return inflight_batches
 
     def abort_request(self, recv_req: AbortReq):
+        if getattr(self, "_pic_combine_parked", None):
+            from nebula.integrations.sglang.transfer.scatter_xfer import abort_parked_combines
+
+            abort_parked_combines(self, recv_req)
+
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
                 self._pending_chunked_abort_req = chunked_req
@@ -5477,7 +5527,9 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
-            self._release_aborted_request(req)
+            self._release_aborted_request(
+                req, recv_req.abort_message or "Request aborted before forward."
+            )
             self.beam_coordinator.retire_group(req)
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.

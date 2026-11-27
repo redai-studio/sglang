@@ -489,6 +489,7 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="Override the kernel backend for linear attention decode. If not set, uses --linear-attn-backend.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     linear_attn_prefill_backend: A[
@@ -496,6 +497,7 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="Override the kernel backend for linear attention prefill/extend. If not set, uses --linear-attn-backend; compatible SM100 GDN models may automatically select FlashInfer.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     linear_attn_verify_backend: A[

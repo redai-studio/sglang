@@ -14,6 +14,8 @@ from typing import (
 
 import torch
 
+from nebula.integrations.sglang.cache.ownership import NebulaInvariantCheckerMixin
+
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
@@ -51,7 +53,7 @@ BUSY_MEM_CHECK_LOG_RING_SIZE = 1000
 
 
 @dataclass(kw_only=True, slots=True)
-class SchedulerInvariantChecker:
+class SchedulerInvariantChecker(NebulaInvariantCheckerMixin):
     is_hybrid_swa: bool
     is_hybrid_ssm: bool
     disaggregation_mode: DisaggregationMode
@@ -314,6 +316,12 @@ class SchedulerInvariantChecker:
         if self.get_last_batch() is None:
             return
 
+        pic_check = self._check_pic_memory()
+        if pic_check is not None:
+            leak, msg = pic_check
+            assert not leak, f"PIC Pool Mem Leak Detected! {msg}"
+            return
+
         ps = self.pool_stats_observer.get_pool_stats()
         full_uncached, swa_uncached = self._get_total_uncached_sizes()
 
@@ -462,6 +470,11 @@ class SchedulerInvariantChecker:
         self, ps: PoolStats, uncached: int = 0
     ) -> Tuple[bool, List[str]]:
         """Check memory invariant across all pools. Returns (has_leak, messages)."""
+        pic_check = self._check_pic_memory()
+        if pic_check is not None:
+            leak, msg = pic_check
+            return leak, [msg]
+
         has_leak = False
         messages = []
 

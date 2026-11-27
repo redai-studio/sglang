@@ -3,6 +3,8 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from nebula.integrations.sglang.attention.kda import KDAPICMixin
+
 from sglang.kernels.ops.attention import kda_fused_decode, kda_fused_decode_aiter_hip
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
@@ -461,7 +463,7 @@ def ragged_verify_dense_scatter_indices(
     ).clamp_(max=batch_size * draft_token_num)
 
 
-class KDAAttnBackend(MambaAttnBackendBase):
+class KDAAttnBackend(KDAPICMixin, MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 
     # The verify kernel is varlen and the conv path scatters ragged tokens

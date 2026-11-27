@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    ZERO_UPPER: tl.constexpr = False,
 ):
     """
     Fused kernel: compute beta * K @ K^T (lower triangular) + solve_tril (I+A)^{-1} in one pass.
@@ -326,6 +327,11 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         A, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
     )
 
+    if ZERO_UPPER:
+        o_t = tl.arange(0, BT)
+        p_upper = A + (i_t * BT + o_t[:, None]) * H * BT + o_t[None, :]
+        tl.store(p_upper, 0.0, ((i_t * BT + o_t[:, None]) < T) & (o_t[:, None] // BC < o_t[None, :] // BC))
+
     tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), boundary_check=(0, 1))
     tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), boundary_check=(0, 1))
     tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), boundary_check=(0, 1))
@@ -346,6 +352,7 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    all_tokens_covered: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
@@ -373,6 +380,8 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
+        all_tokens_covered (bool):
+            Caller guarantees cu_seqlens and chunk_indices cover every output token.
 
     Returns:
         w (torch.Tensor): shape `[B, T, H, K]`
@@ -389,7 +398,7 @@ def chunk_gated_delta_rule_fwd_intra(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     # Step 1: fused kkt + solve_tril
-    A = torch.zeros(B, T, H, BT, device=k.device, dtype=k.dtype)
+    A = (torch.empty if all_tokens_covered and BT == 64 else torch.zeros)(B, T, H, BT, device=k.device, dtype=k.dtype)
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[(NT, B * H)](
         k=k,
         g=g,
@@ -403,6 +412,7 @@ def chunk_gated_delta_rule_fwd_intra(
         K=K,
         BT=BT,
         BC=BC,
+        ZERO_UPPER=all_tokens_covered and BT == 64,
     )
 
     # Step 2: recompute_w_u

@@ -1185,6 +1185,10 @@ class Req(ReqDllmMixin):
         # Tokens [0, prefix_len) are already in the row, or, before allocation,
         # on the path to last_node; the next extend starts at prefix_len.
         self.prefix_len: int = 0
+
+        from nebula.integrations.sglang.serving.request import init_request_state
+
+        init_request_state(self)
         # TODO(ispobock): rename to last_device_node
         self.last_node: Any = None
         self.last_host_node: Any = None
@@ -1675,6 +1679,10 @@ class Req(ReqDllmMixin):
             if match_result.cache_protected_len is None:
                 self.kv.cache_protected_len = self.prefix_len
 
+            from nebula.integrations.sglang.serving.request import apply_cache_match
+
+            apply_cache_match(self, match_result)
+
             if self.is_dllm():
                 self._update_block_offset_for_dllm()
 
@@ -1958,6 +1966,7 @@ class Req(ReqDllmMixin):
         self.retraction_count += 1
 
         self.prefix_len = 0
+        self._pic_locks_released = False
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
@@ -2736,7 +2745,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        from nebula.integrations.sglang.serving.request import extend_input_ids
+
+        input_ids = extend_input_ids(self)
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]

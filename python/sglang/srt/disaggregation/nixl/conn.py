@@ -18,6 +18,9 @@ import zmq
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
+from nebula.integrations.sglang.transfer.nixl_lifecycle import post_xfer
+from nebula.integrations.sglang.transfer.transport import plan_kv_transfer_blocks
+
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import (
     ABORT_TAG,
@@ -38,7 +41,6 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     build_dcp_token_transfer_plan,
-    group_concurrent_contiguous,
     pack_int_lists,
     unpack_int_lists,
 )
@@ -251,6 +253,7 @@ class KVArgsRegisterInfo:
     dst_state_item_lens: List[List[int]] = dataclasses.field(default_factory=list)
     dst_state_dim_per_tensor: List[List[int]] = dataclasses.field(default_factory=list)
     dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
+    dst_pic_mamba_state: bool = False
     dst_homogeneous_mem_kind: Optional[str] = None
     kv_xfer_segments: Optional[List[_KVXferPreparedSegment]] = None
     staging_base_ptr: int = 0
@@ -323,6 +326,7 @@ class KVArgsRegisterInfo:
             dst_state_item_lens=dst_state_item_lens,
             dst_state_dim_per_tensor=dst_state_dim_per_tensor,
             dst_state_layer_ids=dst_state_layer_ids,
+            dst_pic_mamba_state=len(msg) > 23 and msg[23] == b"1",
             staging_base_ptr=(
                 struct.unpack("Q", msg[14])[0]
                 if len(msg) > 14 and len(msg[14]) == 8
@@ -384,7 +388,7 @@ def repeat_indices_over_layers(
     (K+V ptrs, 2×N entries).
     """
     offsets = np.arange(num_layers, dtype=np.int32) * layer_length
-    return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32)
+    return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32, copy=False)
 
 
 @dataclasses.dataclass
@@ -447,6 +451,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        self._worker_handles = threading.local()
+        self.aborted_rooms = {}
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.transfer_source_rank = (
             self.kv_args.pp_rank * get_parallel().tp_size + self.kv_args.engine_rank
@@ -719,6 +725,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx.prefetch_sockets,
         )
         self._staging_ctx.prefetched_rooms.add(room)
+
+    # Reuse submitted-handle ownership without replacing upstream room/ACK logic.
+    _post_xfer = post_xfer
 
     def check_status(self, bootstrap_room: int):
         return self.request_status.get(bootstrap_room, KVPoll.WaitingForInput)
@@ -1239,6 +1248,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             kv_chunk: TransferKVChunk = queue.get()
             room = kv_chunk.room
             handles: List[Any] = []
+            self._worker_handles.value = handles
             settle_timed_out = False
             room_transfer_infos = None
             try:
@@ -1410,14 +1420,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     plan.target_src_token_indices,
                                     packed_source_by_dcp_rank,
                                 )
-                                handles.extend(
-                                    self.send_kvcache_dcp(
-                                        req.agent_name,
-                                        dst_info,
-                                        plan,
-                                        notif,
-                                        packed_src,
-                                    )
+                                self.send_kvcache_dcp(
+                                    req.agent_name,
+                                    dst_info,
+                                    plan,
+                                    notif,
+                                    packed_src,
                                 )
                             elif (
                                 self.is_mla_backend
@@ -1429,7 +1437,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                         raise RuntimeError(
                                             "Missing NIXL destination KV memory kind"
                                         )
-                                    kv_xfer_handle = self.send_kvcache(
+                                    self.send_kvcache(
                                         req.agent_name,
                                         src_prefill_kv_indices,
                                         dst_info.dst_kv_ptrs,
@@ -1441,29 +1449,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                         ),
                                     )
                                 else:
-                                    handles.extend(
-                                        self.send_kvcache_mixed(
-                                            req.agent_name,
-                                            src_prefill_kv_indices,
-                                            chunked_dst_kv_indice,
-                                            notif,
-                                        )
+                                    self.send_kvcache_mixed(
+                                        req.agent_name,
+                                        src_prefill_kv_indices,
+                                        chunked_dst_kv_indice,
+                                        notif,
                                     )
                             else:
-                                kv_xfer_handle = self.send_kvcache_slice(
+                                self.send_kvcache_slice(
                                     req.agent_name,
                                     src_prefill_kv_indices,
                                     chunked_dst_kv_indice,
                                     notif,
                                 )
 
-                        if kv_xfer_handle is not None:
-                            handles.append(kv_xfer_handle)
-
                     if kv_chunk.is_last_chunk:
                         dst_info = self.decode_kv_args_table[req.agent_name]
                         if kv_chunk.state_indices:
-                            state_xfer_handles = self.maybe_send_extra(
+                            self.maybe_send_extra(
                                 req.agent_name,
                                 kv_chunk.state_indices,
                                 dst_info.dst_state_data_ptrs,
@@ -1475,9 +1478,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_state_item_lens=dst_info.dst_state_item_lens,
                                 dst_state_dim_per_tensor=dst_info.dst_state_dim_per_tensor,
                                 dst_state_layer_ids=dst_info.dst_state_layer_ids,
-                            )
-                            handles.extend(
-                                h for h in state_xfer_handles if h is not None
+                                src_mamba_entry_indices=(
+                                    None
+                                    if dst_info.dst_pic_mamba_state
+                                    else getattr(
+                                        self.kv_args, "pic_mamba_pd_entry_indices", None
+                                    )
+                                ),
                             )
 
                         if kv_chunk.prefill_aux_index is None:
@@ -1493,17 +1500,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             aux_notif += (
                                 f"_nokv_{self.transfer_source_rank}_{kv_chunk.chunk_id}"
                             )
-                        aux_xfer_handle = self.send_aux(
+                        self.send_aux(
                             req.agent_name,
                             kv_chunk.prefill_aux_index,
                             dst_info.dst_aux_ptrs,
                             req.dst_aux_index,
                             aux_notif,
                         )
-                        handles.append(aux_xfer_handle)
 
                 if staging_deferred:
-                    # Chunk has been re-enqueued; do not advance status.
+                    # Earlier destinations may already have posted DMA.
+                    _, any_failed = self._await_handles(handles, failure_seen=False)
+                    if any_failed:
+                        raise RuntimeError(f"NIXL transfer encountered ERR room={room}")
                     continue
 
                 # Raise only once every handle of this batch settled, not on the
@@ -1594,6 +1603,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})
+            finally:
+                self._worker_handles.value = None
 
     def register_buffer_to_engine(self):
         self.kv_descs = []
@@ -1725,6 +1736,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_layer_ids: Optional[List[int]] = None,
         dst_layer_ids: Optional[List[int]] = None,
         dst_item_lens: Optional[List[int]] = None,
+        src_slot_stride_mult: int = 1,
     ):
         """Generic KV cache transfer supporting both MHA and MLA architectures.
         Used by both send_kvcache and maybe_send_extra.
@@ -1764,9 +1776,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             if not xfer_handle:
                 raise Exception("KVSender failed to create prepped transfer")
-            state = self.agent.transfer(xfer_handle)
-            if state == "ERR":
-                raise Exception("KVSender failed to post prepped transfer")
+            self._post_xfer(xfer_handle, "KVSender failed to post prepped transfer")
             return xfer_handle
 
         # Non-prepped path: used for state transfers (SWA/NSA) via maybe_send_extra.
@@ -1777,11 +1787,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_data_ptrs = np.array(src_data_ptrs, dtype=np.uint64)
         dst_data_ptrs = np.array(dst_data_ptrs, dtype=np.uint64)
         item_lens = np.array(item_lens, dtype=np.uint64)
-
-        # group by indices
-        prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
-            prefill_data_indices, dst_data_indices
-        )
 
         logger.debug(f"sending kvcache to {peer_name} with notif {notif}")
         # Make descs
@@ -1869,13 +1874,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_addrs = []
         dst_lens = []
 
-        # Precompute block starts/lengths to reduce Python-level loops.
-        prefill_starts = np.fromiter(
-            (block[0] for block in prefill_kv_blocks), dtype=np.uint64
-        )
-        dst_starts = np.fromiter((block[0] for block in dst_kv_blocks), dtype=np.uint64)
-        block_lens = np.fromiter(
-            (len(block) for block in prefill_kv_blocks), dtype=np.uint64
+        prefill_starts, dst_starts, block_lens = plan_kv_transfer_blocks(
+            prefill_data_indices, dst_data_indices, src_slot_stride_mult
         )
 
         for src_ptr, dst_ptr, item_len in layers_params:
@@ -1920,9 +1920,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("KVSender failed to create transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("KVSender failed to post transfer")
+        self._post_xfer(xfer_handle, "KVSender failed to post transfer")
         return xfer_handle
 
     def send_kvcache(
@@ -2098,9 +2096,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             if not xfer_handle:
                 raise Exception("KVSender failed to create mixed prepped transfer")
-            state = self.agent.transfer(xfer_handle)
-            if state == "ERR":
-                raise Exception("KVSender failed to post mixed prepped transfer")
+            self._post_xfer(xfer_handle, "KVSender failed to post mixed prepped transfer")
             handles.append(xfer_handle)
         return handles
 
@@ -2145,9 +2141,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("KVSender failed to create prepped slice transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("KVSender failed to post prepped slice transfer")
+        self._post_xfer(xfer_handle, "KVSender failed to post prepped slice transfer")
         return xfer_handle
 
     def send_kvcache_staged(
@@ -2257,9 +2251,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 f"(src=0x{staging_buffer.get_ptr():x}, dst=0x{dst_write_ptr:x}, "
                 f"size={per_rank_bytes})"
             )
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise RuntimeError("[Staging] NIXL bulk transfer failed to post")
+        self._post_xfer(xfer_handle, "[Staging] NIXL bulk transfer failed to post")
         return xfer_handle
 
     def _try_create_staging_strategy(self, staging_buffer):
@@ -2392,9 +2384,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("KVSender failed to create transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("KVSender failed to post transfer")
+        self._post_xfer(xfer_handle, "KVSender failed to post transfer")
         return xfer_handle
 
     def _send_slot_state(
@@ -2446,9 +2436,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("KVSender failed to create dsa_tail transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("KVSender failed to post dsa_tail transfer")
+        self._post_xfer(xfer_handle, "KVSender failed to post dsa_tail transfer")
         return xfer_handle
 
     def _send_mamba_state(
@@ -2463,6 +2451,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         notif: str,
         src_layer_ids: list[int] = None,
         dst_layer_ids: list[int] = None,
+        src_mem_kind: str = "VRAM",
+        src_slot_stride_mult: int = 1,
     ):
         """Transfer Mamba states via RDMA."""
         assert len(prefill_state_indices) == 1, "Mamba should have single state index"
@@ -2485,12 +2475,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             length = src_state_item_lens[i]
             if length == 0 or src_state_data_ptrs[i] == 0 or dst_state_ptr == 0:
                 continue
-            src_addr = src_state_data_ptrs[i] + length * int(prefill_state_indices[0])
+            stride = length * src_slot_stride_mult
+            src_addr = src_state_data_ptrs[i] + stride * int(prefill_state_indices[0])
             dst_addr = dst_state_ptr + length * int(dst_state_indices[0])
-            src_addrs.append((src_addr, length, self.kv_args.gpu_id))
+            src_addrs.append(
+                (src_addr, length, _nixl_device_id(src_mem_kind, self.kv_args.gpu_id))
+            )
             dst_addrs.append((dst_addr, length, dst_gpu_id))
 
-        src_descs = self.agent.get_xfer_descs(src_addrs, "VRAM")
+        src_descs = self.agent.get_xfer_descs(src_addrs, src_mem_kind)
         dst_descs = self.agent.get_xfer_descs(dst_addrs, "VRAM")
 
         xfer_handle = self.agent.initialize_xfer(
@@ -2502,9 +2495,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("Failed to create Mamba state transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("Failed to post Mamba state transfer")
+        self._post_xfer(xfer_handle, "Failed to post Mamba state transfer")
         return xfer_handle
 
     def _send_mamba_state_slice(
@@ -2632,9 +2623,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("Failed to create Mamba state slice transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("Failed to post Mamba state slice transfer")
+        self._post_xfer(xfer_handle, "Failed to post Mamba state slice transfer")
         return xfer_handle
 
     def _send_swa_state_slice(
@@ -2689,9 +2678,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         if not xfer_handle:
             raise Exception("Failed to create SWA state slice transfer")
-        state = self.agent.transfer(xfer_handle)
-        if state == "ERR":
-            raise Exception("Failed to post SWA state slice transfer")
+        self._post_xfer(xfer_handle, "Failed to post SWA state slice transfer")
         return xfer_handle
 
     def maybe_send_extra(
@@ -2707,6 +2694,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_state_item_lens: List[List[int]] | None = None,
         dst_state_dim_per_tensor: List[List[int]] | None = None,
         dst_state_layer_ids: List[List[int]] | None = None,
+        src_mamba_entry_indices: List[int] | None = None,
     ):
         """Send state per hybrid component, dispatching by state_type[i]."""
         state_types = getattr(self.kv_args, "state_types", []) or []
@@ -2761,6 +2749,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             comp_notif = f"{notif}_{i}"
 
             if st == StateType.MAMBA:
+                if src_mamba_entry_indices is not None:
+                    # Native decode consumes recurrent state, not PIC segment checkpoints.
+                    (
+                        src_ptrs, src_lens, src_dims, src_conv, src_outer_counts, src_lids
+                    ) = (
+                        [values[j] for j in src_mamba_entry_indices] if values else []
+                        for values in (
+                            src_ptrs, src_lens, src_dims,
+                            src_conv, src_outer_counts, src_lids
+                        )
+                    )
                 if self.attn_tp_size != decode_tp_size:
                     if 0 in src_dims:
                         raise RuntimeError(
@@ -3166,26 +3165,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if notification is None:
             return True
         room_to_be_aborted = notification.room
-
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
-        )
-        if room_active:
-            self.record_failure(
-                room_to_be_aborted,
-                "Aborted by decode-side abort notification.",
-            )
+        status = self.request_status.get(room_to_be_aborted)
+        # A deferred staging chunk can outlive the last chunk's Success.
+        if (
+            status != KVPoll.Success
+            or self._staging_outstanding.get(room_to_be_aborted, 0) > 0
+        ):
+            if status is not None:
+                self.record_failure(
+                    room_to_be_aborted,
+                    "Aborted by decode-side abort notification.",
+                )
+            # Nebula retains the abort for a room whose bootstrap has yet to arrive.
             self.update_status(room_to_be_aborted, KVPoll.Failed)
-            logger.debug(
-                f"Received abort notification for room {room_to_be_aborted}, "
-                f"marked as Failed"
-            )
-        else:
-            logger.debug(
-                f"Received abort notification for room {room_to_be_aborted}, "
-                f"ignoring (already completed or unknown)"
-            )
 
         self._handle_deferred_abort_ack(notification)
         return True
@@ -3229,9 +3221,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if self._handle_abort_notification(waiting_req_bytes):
                     continue
 
-                assert waiting_req_bytes[0] == GUARD, (
-                    f"First message should be {GUARD}. Foreign traffic?"
-                )
+                if waiting_req_bytes[0] != GUARD:
+                    logger.warning(
+                        "Dropping unknown NIXL bootstrap frame %r",
+                        waiting_req_bytes[0][:16],
+                    )
+                    continue
                 waiting_req_bytes = waiting_req_bytes[1:]
                 room = waiting_req_bytes[0].decode("ascii")
                 agent_name = waiting_req_bytes[3].decode("ascii")
@@ -3243,6 +3238,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
                 room = int(room)
+                if room in self.aborted_rooms:
+                    continue
                 if room not in self.transfer_infos:
                     self.transfer_infos[room] = {}
                 self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
@@ -3342,6 +3339,8 @@ class NixlKVSender(CommonKVSender):
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
     def _poll_with_status(self, check_status) -> KVPoll:
+        if self.is_transfer_active():
+            return KVPoll.Transferring
         if self._send_failed:
             return KVPoll.Failed  # type: ignore
         status = check_status(self.bootstrap_room)
@@ -3365,6 +3364,9 @@ class NixlKVSender(CommonKVSender):
                 time.perf_counter() - self._transfer_start_time
             )
         return status
+
+    def is_transfer_active(self) -> bool:
+        return self.kv_mgr._staging_outstanding.get(self.bootstrap_room, 0) > 0
 
     def clear(self) -> None:
         super().clear()
@@ -3600,6 +3602,11 @@ class NixlKVReceiver(CommonKVReceiver):
                             packed_kv_layer_ids,
                             str(self.kv_mgr.dcp_size).encode("ascii"),
                             str(self.kv_mgr.dcp_rank).encode("ascii"),
+                            b"1"
+                            if getattr(
+                                self.kv_mgr.kv_args, "pic_mamba_pd_entry_indices", None
+                            ) is not None
+                            else b"0",
                         ]
                     )
             except zmq.ZMQError:

@@ -21,6 +21,9 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from nebula.integrations.sglang.execution.backend import resolve_algorithm, try_run_prefill
+from nebula.integrations.sglang.diagnostics.pic_perf import start_forward_timing, finish_forward_timing
+
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.environ import envs
@@ -315,6 +318,7 @@ class TpModelWorker(BaseTpWorker):
         self.model_runner_list: List[ModelRunner] = []
 
         self._init_model_config()
+        self.pic_algorithm = resolve_algorithm(server_args, self.model_config)
         self._init_model_runner()
 
         if is_multi_layer_eagle:
@@ -640,10 +644,18 @@ class TpModelWorker(BaseTpWorker):
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
+        if self.pic_algorithm is not None:
+            forward_batch, pic_result = try_run_prefill(
+                self.pic_algorithm, self.model_runner, batch, forward_batch
+            )
+            if pic_result is not None:
+                return pic_result
+
         if self.is_dllm():
             return self._forward_batch_generation_dllm(forward_batch, batch)
 
         if self.pp_group.is_last_rank:
+            fpm_start = start_forward_timing(forward_batch)
             out = self.model_runner.forward(
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,
@@ -658,6 +670,7 @@ class TpModelWorker(BaseTpWorker):
                 kv_loc_plan=forward_batch.kv_loc_plan if return_kv_loc_plan else None,
             )
 
+            finish_forward_timing(batch_result, fpm_start)
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 
             if is_verify:

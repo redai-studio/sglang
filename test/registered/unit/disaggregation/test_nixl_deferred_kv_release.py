@@ -5,6 +5,7 @@ bootstrap thread records the ACK target while a transfer is outstanding; only
 the worker can send that ACK after every handle reaches DONE.
 """
 
+import threading
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ def _manager(
     *, enabled: bool = True, status: KVPoll | None = KVPoll.WaitingForInput
 ) -> NixlKVManager:
     manager = NixlKVManager.__new__(NixlKVManager)
+    manager._worker_handles = threading.local()
     manager.enable_deferred_decode_kv_release = enabled
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()

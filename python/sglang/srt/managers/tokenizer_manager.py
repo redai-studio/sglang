@@ -50,11 +50,17 @@ import fastapi
 import numpy as np
 import pybase64
 import torch
+
+from nebula.integrations.sglang.serving.tokenizer_manager import (
+    PIC_LOAD_HANDOFF, PicIPCHandoff, PicTokenizerMixin, tokenize_request, validate_pic_load,
+)
+from nebula.integrations.sglang.serving.messages import pic_request_values
 import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
 
+from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -446,7 +452,7 @@ _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 _SCHEDULER_EXIT_TIMEOUT_SECS = 15
 
 
-class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+class TokenizerManager(PicTokenizerMixin, TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
@@ -897,11 +903,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
+        dispatch_only: bool = False,
     ):
         self.auto_create_handle_loop()
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        validate_pic_load(obj)
+        admission = PicIPCHandoff.for_request(obj, dispatch_only)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -948,7 +957,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
-                    await self._send_one_request(tokenized_obj)
+                    if admission is not None:
+                        await admission.send(self, tokenized_obj)
+                        if dispatch_only:
+                            return
+                        yield PIC_LOAD_HANDOFF
+                    else:
+                        await self._send_one_request(tokenized_obj)
                     async for response in self._wait_one_response(obj, request):
                         yield response
                 else:
@@ -956,7 +971,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         obj, request, request_states
                     ):
                         yield response
-        except BaseException:
+        except BaseException as exc:
+            if admission is not None:
+                if isinstance(exc, asyncio.CancelledError):
+                    if admission.cancelled(self, request_states):
+                        return
+                elif admission.failed(self, logger, request_states):
+                    return
+                raise
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -1143,6 +1165,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             elif not input_text and self.mm_processor and contains_mm_input:
                 # Use empty placeholder - multimodal processor will override
                 input_ids = []
+            elif (
+                (resolving_view(self.server_args).pic_enable or os.environ.get("PIC_DIAG_FORCE_SPLIT") == "1")
+                and input_text is not None and obj.input_ids is None
+            ):
+                input_ids = tokenize_request(
+                    obj, input_text, self.tokenizer
+                )
             else:
                 input_ids, token_type_ids = await self._tokenize_texts(
                     input_text, is_cross_encoder_request
@@ -1625,6 +1654,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 multi_item_delimiter_indices=obj.multi_item_delimiter_indices,
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
+                **pic_request_values(obj),
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -2465,6 +2495,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         while True:
             with self.soft_watchdog.disable():
                 recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+            if self._pic_handle_control(recv_obj):
+                self.last_receive_tstamp = real_time()
+                self.soft_watchdog.feed()
+                continue
             if isinstance(
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),

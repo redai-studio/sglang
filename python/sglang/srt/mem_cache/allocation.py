@@ -374,6 +374,10 @@ def alloc_for_extend(
     (the last is the host/CPU mirror). ``alloc_req_slots`` raises ``RuntimeError``
     if the pool can't satisfy the batch (fail-loud — see its docstring).
     """
+    extend_allocator = getattr(batch.tree_cache, "alloc_for_extend", None)
+    if extend_allocator is not None:
+        return extend_allocator(batch)
+
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 

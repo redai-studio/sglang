@@ -1478,12 +1478,13 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         extra_max_context_len: int,
         pre_alloc_size: int,
+        req_pool_factory=None,
     ) -> ReqToTokenPool:
         from sglang.srt.disaggregation.decode import (
             HybridMambaDecodeReqToTokenPool,
         )
 
-        req_to_token_pool = HybridMambaDecodeReqToTokenPool(
+        req_to_token_pool = (req_pool_factory or HybridMambaDecodeReqToTokenPool)(
             size=max_num_reqs,
             max_context_len=self.model_config.context_len + extra_max_context_len,
             device=self.device,
@@ -1542,6 +1543,7 @@ class KVCacheConfigurator:
         *,
         max_num_reqs: int,
         extra_max_context_len: int,
+        req_pool_factory=None,
     ) -> ReqToTokenPool:
         # DSPARK/DFLASH commit routes through the backend fold (KDA-only); a
         # non-KDA model there would scatter a None intermediate_ssm and crash.
@@ -1555,7 +1557,7 @@ class KVCacheConfigurator:
                 "--enable-linear-replayssm-spec with DSPARK/DFLASH requires a KDA "
                 "model; got a non-KDA model."
             )
-        req_to_token_pool = HybridReqToTokenPool(
+        req_to_token_pool = (req_pool_factory or HybridReqToTokenPool)(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,

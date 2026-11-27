@@ -107,6 +107,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
 )
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from nebula.integrations.sglang.serving.tokenizer_manager import dispatch_generate
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.parser.template_detection import resolve_auto_parsers
@@ -478,6 +479,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
+        pic_segment_roles: Optional[List[str]] = None,
     ) -> Union[Dict, Iterator[Dict]]:
         """
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::GenerateReqInput`.
@@ -497,6 +499,7 @@ class Engine(EngineScoreMixin, EngineBase):
             mm_hashes=mm_hashes,
             mm_content_hashes=mm_content_hashes,
             cache_salt=cache_salt,
+            pic_segment_roles=pic_segment_roles,
             return_logprob=return_logprob,
             logprob_start_len=logprob_start_len,
             top_logprobs_num=top_logprobs_num,
@@ -593,7 +596,15 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
-    ) -> Union[Dict, AsyncIterator[Dict]]:
+        pic_segment_roles: Optional[List[str]] = None,
+        pic_segments: Optional[List[Tuple[int, int]]] = None,
+        pic_segment_cacheable: Optional[List[bool]] = None,
+        pic_scatter_single_seg: bool = False,
+        pic_scatter_meta: Optional[Dict] = None,
+        pic_combine: Optional[list] = None,
+        pic_load_meta: Optional[Dict] = None,
+        dispatch_only: bool = False,
+    ) -> Optional[Union[Dict, AsyncIterator[Dict]]]:
         """
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::GenerateReqInput`.
         Please refer to `GenerateReqInput` for the documentation.
@@ -601,6 +612,9 @@ class Engine(EngineScoreMixin, EngineBase):
         routed_dp_rank = self._resolve_routed_dp_rank(
             routed_dp_rank, data_parallel_rank
         )
+
+        if dispatch_only and not pic_scatter_single_seg:
+            raise ValueError("dispatch_only is reserved for PIC scatter admission")
 
         obj = GenerateReqInput(
             text=prompt,
@@ -612,6 +626,7 @@ class Engine(EngineScoreMixin, EngineBase):
             mm_hashes=mm_hashes,
             mm_content_hashes=mm_content_hashes,
             cache_salt=cache_salt,
+            pic_segment_roles=pic_segment_roles,
             return_logprob=return_logprob,
             logprob_start_len=logprob_start_len,
             top_logprobs_num=top_logprobs_num,
@@ -634,9 +649,16 @@ class Engine(EngineScoreMixin, EngineBase):
             session_id=session_id,
             session_params=session_params,
             priority=priority,
+            pic_segments=pic_segments,
+            pic_segment_cacheable=pic_segment_cacheable,
+            pic_scatter_single_seg=pic_scatter_single_seg,
+            pic_scatter_meta=pic_scatter_meta,
+            pic_combine=pic_combine,
+            pic_load_meta=pic_load_meta,
         )
-        generator = self.tokenizer_manager.generate_request(obj, None)
-
+        generator = await dispatch_generate(self.tokenizer_manager, obj, dispatch_only=dispatch_only)
+        if generator is None:
+            return None
         if stream is True:
             return generator
         else:
