@@ -764,6 +764,7 @@ class SchedulerDisaggregationPrefillMixin:
             if self.gracefully_exit:
                 break
 
+            early_processed = False
             # Stop dispatching at pause requests while waiting for a batch result.
             received_inputs = self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
@@ -804,6 +805,8 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # Launch the current batch
                 if batch:
+                    if getattr(self.server_args, "pic_algorithm", None):
+                        early_processed = self._pic_process_ready_final_result(batch)
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
                     batch_result = self.run_batch(batch)
@@ -812,7 +815,7 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     batch_result = None
 
-            if self.last_batch:
+            if self.last_batch and not early_processed:
                 if self.enable_continuous_input_polling:
                     # Resume intake until the oldest result is ready on all TP ranks.
                     oldest_batch_result = self.result_queue[0][1]
