@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -24,6 +24,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     MMInputsProcessError,
+    PicScatterHandleReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     sock_recv,
@@ -71,6 +72,39 @@ class SchedulerRequestReceiver:
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
 
+    raw_staging: List = field(default_factory=list)
+    _ingress_active: bool = field(default=False, init=False)
+
+    def progress_raw_request(self, try_dispatch: Callable[[Any], bool]) -> bool:
+        if self._ingress_active:
+            return False
+        object.__setattr__(self, "_ingress_active", True)
+        try:
+            return self._progress_raw_request(try_dispatch)
+        finally:
+            object.__setattr__(self, "_ingress_active", False)
+
+    def _progress_raw_request(self, try_dispatch: Callable[[Any], bool]) -> bool:
+        """Advance one ready transport frame; defer raw requests for normal preprocessing."""
+        ordinary = (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput,
+                    BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        # Scan staged frames, then pull at most one new raw frame. A control
+        # barrier stops both dispatch and further socket reads until normal recv.
+        for index in range(len(self.raw_staging) + 1):
+            if index == len(self.raw_staging):
+                self.raw_staging.extend(self._pull_raw_reqs(progress=True))
+                if index == len(self.raw_staging):
+                    break
+            req = self.raw_staging[index]
+            if isinstance(req, ordinary):
+                continue
+            if not isinstance(req, PicScatterHandleReq) or req.terminal_error is not None:
+                break
+            if try_dispatch(req):
+                del self.raw_staging[index]
+                return True
+        return False
+
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
             return False
@@ -80,6 +114,15 @@ class SchedulerRequestReceiver:
     def recv_requests(
         self, local_reqs: Optional[List[AbortReq]] = None
     ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]]:
+        if self._ingress_active:
+            return []
+        object.__setattr__(self, "_ingress_active", True)
+        try:
+            return self._recv_requests(local_reqs)
+        finally:
+            object.__setattr__(self, "_ingress_active", False)
+
+    def _recv_requests(self, local_reqs: Optional[List[AbortReq]] = None) -> List:
         """Receive results at tp_rank = 0 and broadcast it to all other TP ranks.
 
         local_reqs are aborts the caller decided on this rank; they ride the
@@ -109,35 +152,52 @@ class SchedulerRequestReceiver:
 
         return recv_reqs
 
-    def _pull_raw_reqs(self) -> Optional[List]:
+    def _pull_raw_reqs(self, *, progress: bool = False) -> Optional[List]:
         if get_parallel().pp_rank == 0:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-                recv_reqs = []
+                count = len(self.raw_staging) if self.max_recv_per_poll < 0 else self.max_recv_per_poll
+                recv_reqs = [] if progress else self.raw_staging[:count]
+                if not progress:
+                    del self.raw_staging[:len(recv_reqs)]
+                if self.recv_limit_reached(len(recv_reqs)):
+                    return recv_reqs
 
                 # Rust ringbuffer backend: drain the in-process ring fed by the
                 # embedded Rust TokenizerManager instead of a zmq socket. Same
                 # non-blocking, msgpack-decoded contract as the zmq path below.
                 if envs.SGLANG_RUST_SERVER.get():
-                    recv_reqs.extend(
-                        self.recv_from_tokenizer.drain(self.max_recv_per_poll)
-                    )
+                    limit = 1 if progress else self.max_recv_per_poll
+                    if limit >= 0:
+                        limit = max(0, limit - len(recv_reqs))
+                    if limit != 0:
+                        recv_reqs.extend(self.recv_from_tokenizer.drain(limit))
                     return recv_reqs
 
                 while True:
                     try:
-                        if self.recv_limit_reached(len(recv_reqs)):
+                        if self.recv_limit_reached(len(recv_reqs)) or (progress and recv_reqs):
                             break
                         recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
                     except zmq.ZMQError:
+                        if progress:
+                            raise
                         break
                     recv_reqs.append(recv_req)
 
+                if progress and self.recv_from_rpc is None:
+                    return recv_reqs
                 while True:
                     try:
-                        if self.recv_limit_reached(len(recv_reqs)):
+                        if self.recv_limit_reached(len(recv_reqs)) or (progress and recv_reqs):
                             break
                         recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
                     except zmq.ZMQError:
+                        if progress:
+                            raise
                         break
                     recv_reqs.append(recv_rpc)
             else:
