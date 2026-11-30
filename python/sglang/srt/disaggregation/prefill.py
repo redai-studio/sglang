@@ -769,6 +769,23 @@ class SchedulerDisaggregationPrefillMixin:
             received_inputs = self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
             )
+            if (not self._engine_paused and not self.gracefully_exit
+                    and not self._deferred_input_requests
+                    and getattr(self.server_args, "pic_algorithm", None)
+                    and self.is_generation and self.spec_algorithm.is_none()
+                    and not self.enable_lora and self.chunked_req is None):
+                parallel = get_parallel()
+                if all(size == 1 for size in (parallel.tp_size, parallel.dp_size,
+                                             parallel.pp_size, parallel.attn_cp_size)):
+                    early_processed = self._pic_process_ready_final_result()
+                    if early_processed:
+                        waiting_for_batch_result = False
+                    if self.disagg_prefill_inflight_queue:
+                        active_reqs = {id(req) for pending_batch, _ in self.result_queue
+                                       for req in pending_batch.reqs}
+                        if all(not req.pending_bootstrap and id(req) not in active_reqs
+                               for req in self.disagg_prefill_inflight_queue):
+                            self.process_disagg_prefill_inflight_queue()
             self._pic_drain()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
@@ -805,7 +822,7 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # Launch the current batch
                 if batch:
-                    if getattr(self.server_args, "pic_algorithm", None):
+                    if not early_processed and getattr(self.server_args, "pic_algorithm", None):
                         early_processed = self._pic_process_ready_final_result(batch)
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
