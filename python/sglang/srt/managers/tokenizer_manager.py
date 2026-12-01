@@ -55,6 +55,7 @@ from nebula.integrations.sglang.serving.tokenizer_manager import (
     PIC_LOAD_HANDOFF, PicIPCHandoff, PicTokenizerMixin, tokenize_request, validate_pic_load,
 )
 from nebula.integrations.sglang.serving.messages import pic_request_values
+from nebula.integrations.sglang.serving.hit_ingress import configure_hit_ingress
 import uvloop
 import zmq
 import zmq.asyncio
@@ -548,6 +549,7 @@ class TokenizerManager(PicTokenizerMixin, TokenizerControlMixin, TokenizerManage
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
+        configure_hit_ingress(self, port_args)
 
         # Init running status
         self.init_running_status()
@@ -2281,6 +2283,9 @@ class TokenizerManager(PicTokenizerMixin, TokenizerControlMixin, TokenizerManage
             elif get_serving().tokenizer_worker_num == 1:
                 return
         req = AbortReq(rid=rid, abort_all=abort_all)
+        ingress = getattr(self, "_pic_hit_ingress", None)
+        if ingress is not None:
+            ingress.abort(rid, abort_all)
         try:
             self._dispatch_to_scheduler(req)
         except BaseException:

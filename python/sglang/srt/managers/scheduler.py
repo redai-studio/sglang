@@ -483,6 +483,7 @@ class Scheduler(
         # Parse args
         self.server_args = server_args
         self.nccl_port = port_args.nccl_port
+        self._pic_instance_id = port_args.instance_id
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.abort_on_priority_when_disabled = (
@@ -676,6 +677,8 @@ class Scheduler(
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
+        if resolving_view(self.server_args).pic_enable:
+            self._pic_init_hit_progress()
 
         # Init overlap schedule
         self.init_overlap()
@@ -1882,6 +1885,9 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        progress = getattr(self, "_pic_hit_progress", None)
+        if progress is not None:
+            progress.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 _NUM_COMPONENT_TYPES = len(ComponentType)
 
 _LAST_ACCESS_TIME_COUNTER_FLOAT = float64(1.0)
+_ACCESS_CLOCK = None
 _COMPONENT_UUID_RANGE_SIZE = 100_000_000_000_000
 _COMPONENT_UUID_RANGE_INDEX = {
     ComponentType.SWA: 0,
@@ -159,6 +160,8 @@ class LRURefreshPhase(str, Enum):
 
 def get_and_increase_time_counter() -> float64:
     global _LAST_ACCESS_TIME_COUNTER_FLOAT
+    if _ACCESS_CLOCK is not None:
+        return float64(_ACCESS_CLOCK())
     ret = _LAST_ACCESS_TIME_COUNTER_FLOAT
     _LAST_ACCESS_TIME_COUNTER_FLOAT += 1.0
     return ret
