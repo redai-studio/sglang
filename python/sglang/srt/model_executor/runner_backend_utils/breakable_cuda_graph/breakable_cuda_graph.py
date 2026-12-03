@@ -47,6 +47,7 @@ __all__ = [
     "BreakableCUDAGraph",
     "BreakableCUDAGraphCapture",
     "break_graph",
+    "mark_graph_boundary",
 ]
 
 
@@ -298,14 +299,21 @@ class BreakableCUDAGraph:
     def __init__(self, deduped_cuda_graph=None) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._boundaries: dict[str, tuple[int, tuple[Any, ...]]] = {}
         self._deduped_cuda_graph = deduped_cuda_graph
 
-    def replay(self) -> None:
+    def boundary(self, name):
+        """Return the address-stable handoff recorded at a named boundary."""
+        return self._boundaries[name][1]
+
+    def replay(self, *, begin=None, end=None) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
-            for i, seg in enumerate(self._segments):
-                seg.replay()
+            start = self._boundaries[begin][0] if begin is not None else 0
+            stop = self._boundaries[end][0] if end is not None else len(self._segments)
+            for i in range(start, stop):
+                self._segments[i].replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
@@ -431,3 +439,22 @@ class BreakableCUDAGraphCapture:
 def break_graph() -> None:
     """Insert a graph break. The @eager_on_graph decorator does the actual
     segment split; this function body intentionally does nothing."""
+
+
+def mark_graph_boundary(name: str, *values):
+    """Split an existing capture for later token-bucket handoff, without copies.
+
+    The caller owns the tensor/metadata contract at this boundary. Values retain
+    their capture-time addresses and must be refreshed before suffix replay.
+    """
+    capture = _current_capture_var.get()
+    if capture is None:
+        return values
+    graph = capture.cuda_graph
+    if name in graph._boundaries:
+        raise ValueError(f"duplicate graph boundary {name}")
+    capture._end_current_segment()
+    graph._boundaries[name] = (len(graph._segments), values)
+    graph._break_fns.append(lambda: None)
+    capture._begin_new_segment()
+    return values

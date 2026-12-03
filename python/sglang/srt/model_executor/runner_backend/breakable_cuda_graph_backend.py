@@ -258,6 +258,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         with enable_breakable_cuda_graph():
             yield
 
+    def captured_graph(self, shape_key):
+        """Access startup-captured sections without creating new shape keys."""
+        return self._graphs[shape_key]
+
     def replay(
         self,
         shape_key: ShapeKey,
@@ -265,7 +269,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         **kwargs,
     ) -> Any:
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            self._graphs[shape_key].replay(begin=kwargs.get("begin"), end=kwargs.get("end"))
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
